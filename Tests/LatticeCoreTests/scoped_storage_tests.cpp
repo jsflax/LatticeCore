@@ -350,12 +350,29 @@ TEST(ScopedStorage, Epoch9ToEpoch10MigrationBackfillsOrdScopeKeyAndUpgradesUniqu
             "z-01", "y-02", "x-03", "w-04", "v-05", "u-06",
             "t-07", "s-08", "r-09", "q-10", "p-11", "a-12"
         };
+        auto is_canonical_fractional_key = [](const std::string& key) {
+            if (key.empty() || key.back() == '0') return false;
+            for (char c : key) {
+                const bool ok = (c >= '0' && c <= '9') ||
+                                (c >= 'A' && c <= 'Z') ||
+                                (c >= 'a' && c <= 'z');
+                if (!ok) return false;
+            }
+            return true;
+        };
+
         for (size_t i = 0; i < expected_p1.size(); ++i) {
+            const auto ord = std::get<std::string>(p1_rows[i].at("ord"));
             EXPECT_EQ(std::get<std::string>(p1_rows[i].at("rhs")), expected_p1[i]);
-            EXPECT_EQ(std::get<std::string>(p1_rows[i].at("ord")),
-                      lattice::format_backfill_ord(static_cast<int64_t>(i + 1)));
+            EXPECT_EQ(ord, lattice::format_backfill_ord(static_cast<int64_t>(i + 1)));
+            EXPECT_TRUE(is_canonical_fractional_key(ord))
+                << "Backfilled ord at rank " << (i + 1) << " must not end in '0': " << ord;
+            if (i > 0) {
+                EXPECT_LT(std::get<std::string>(p1_rows[i - 1].at("ord")), ord);
+            }
             EXPECT_EQ(std::get<std::string>(p1_rows[i].at("scopeKey")), "default");
         }
+        EXPECT_EQ(std::get<std::string>(p1_rows[9].at("ord")), "a0000000010V");
 
         // Partitioned independently per lhs: p-2 starts at rank 1 again
         auto p2_rows = db.db().query(
@@ -363,9 +380,24 @@ TEST(ScopedStorage, Epoch9ToEpoch10MigrationBackfillsOrdScopeKeyAndUpgradesUniqu
             "WHERE lhs = 'p-2' ORDER BY ord ASC, rhs ASC");
         ASSERT_EQ(p2_rows.size(), 2u);
         EXPECT_EQ(std::get<std::string>(p2_rows[0].at("rhs")), "zz-1");
-        EXPECT_EQ(std::get<std::string>(p2_rows[0].at("ord")), "a0000000001");
+        EXPECT_EQ(std::get<std::string>(p2_rows[0].at("ord")), "a0000000001V");
         EXPECT_EQ(std::get<std::string>(p2_rows[1].at("rhs")), "aa-2");
-        EXPECT_EQ(std::get<std::string>(p2_rows[1].at("ord")), "a0000000002");
+        EXPECT_EQ(std::get<std::string>(p2_rows[1].at("ord")), "a0000000002V");
+
+        // Verify next_ord_key never emits trailing '0' across ranks 1..25 or fallback keys
+        std::string cur = std::get<std::string>(p1_rows.back().at("ord"));
+        for (int rank = 13; rank <= 25; ++rank) {
+            const std::string nxt = lattice::next_ord_key(cur);
+            EXPECT_LT(cur, nxt);
+            EXPECT_TRUE(is_canonical_fractional_key(nxt)) << "rank " << rank << ": " << nxt;
+            cur = nxt;
+        }
+        EXPECT_EQ(lattice::format_backfill_ord(20), "a0000000020V");
+        for (const std::string& probe : {"V", "z", "zz", "a0", "9", "Z"}) {
+            const std::string nxt = lattice::next_ord_key(probe);
+            EXPECT_LT(probe, nxt);
+            EXPECT_TRUE(is_canonical_fractional_key(nxt)) << "probe=" << probe << " nxt=" << nxt;
+        }
 
         // Virtual link table also backfilled `ord` & `scopeKey`
         auto vrows = db.db().query(
@@ -735,7 +767,7 @@ TEST(ScopedStorage, EvictScopeLeavesZeroOrphansAndSuppressesOutboxAndAudit) {
     ev_parent.children.push_back(&ev_child_a);
     ev_parent.children.push_back(&ev_child_b);
     db.db().execute(
-        "INSERT INTO _ScopedParent_mixed(lhs, rhs, rhs_type, scopeKey, ord) VALUES(?, ?, 'ScopedChild', 'room:evict', 'a0000000001')",
+        "INSERT INTO _ScopedParent_mixed(lhs, rhs, rhs_type, scopeKey, ord) VALUES(?, ?, 'ScopedChild', 'room:evict', 'a0000000001V')",
         {ev_parent.global_id(), ev_child_a.global_id()});
     db.db().execute(
         "INSERT INTO _ScopedEvictUnion(globalId, scopeKey, \"case\", note) VALUES('un-evict', 'room:evict', 'note', 'bye')");
@@ -757,7 +789,7 @@ TEST(ScopedStorage, EvictScopeLeavesZeroOrphansAndSuppressesOutboxAndAudit) {
     kp_parent.favorite = &kp_child;
     kp_parent.children.push_back(&kp_child);
     db.db().execute(
-        "INSERT INTO _ScopedParent_mixed(lhs, rhs, rhs_type, scopeKey, ord) VALUES(?, ?, 'ScopedChild', 'room:keep', 'a0000000001')",
+        "INSERT INTO _ScopedParent_mixed(lhs, rhs, rhs_type, scopeKey, ord) VALUES(?, ?, 'ScopedChild', 'room:keep', 'a0000000001V')",
         {kp_parent.global_id(), kp_child.global_id()});
     db.db().execute(
         "INSERT INTO _ScopedEvictUnion(globalId, scopeKey, \"case\", note) VALUES('un-keep', 'room:keep', 'note', 'stay')");
@@ -827,6 +859,210 @@ TEST(ScopedStorage, EvictScopeLeavesZeroOrphansAndSuppressesOutboxAndAudit) {
 // ============================================================================
 // 7. cxx_error Default Constructibility (Linux release Swift C++ interop fix)
 // ============================================================================
+
+TEST(ScopedStorage, BoundedHeaderRingOverrunRefreshesOmittedObservedTables) {
+    TempDB tmp{"bounded_header_ring_overrun"};
+
+    constexpr int64_t kRingCap = 12;
+    lattice::configuration owner_cfg(tmp.str());
+    owner_cfg.local_history = lattice::local_history_config::bounded_header_ring(kRingCap);
+    lattice::lattice_db owner(owner_cfg);
+
+    // Seed an initial row so both tables exist and cursor starts past setup
+    owner.scoped("room:overrun").add(TestPerson{"Seed", 1, std::nullopt});
+    owner.scoped("room:keep").add(ScopedChild{"SeedChild"});
+
+    // Observe TestPerson (unscoped, active scope room:overrun, and empty scope room:idle)
+    std::atomic<int> unscoped_table_a_fires{0};
+    std::atomic<int> scoped_overrun_fires{0};
+    std::atomic<int> scoped_idle_fires{0};
+    auto tok_all = owner.add_table_observer("TestPerson", [&](const auto&) {
+        ++unscoped_table_a_fires;
+    });
+    auto tok_overrun = owner.scoped("room:overrun").add_table_observer("TestPerson", [&](const auto&) {
+        ++scoped_overrun_fires;
+    });
+    auto tok_idle = owner.scoped("room:idle").add_table_observer("TestPerson", [&](const auto&) {
+        ++scoped_idle_fires;
+    });
+
+    // Simulate a second process writing 2 TestPerson rows, then overflowing the
+    // ring (> kRingCap) with ScopedChild rows so every TestPerson AuditLog row
+    // is pruned before Process A wakes up.
+    {
+        lattice::database peer(tmp.str());
+        lattice::detail::register_sync_storage_writer(peer);
+        ASSERT_EQ(sqlite3_create_function_v2(
+            peer.handle(), "sync_disabled", 0, SQLITE_UTF8, nullptr,
+            [](sqlite3_context* ctx, int, sqlite3_value**) { sqlite3_result_int(ctx, 0); },
+            nullptr, nullptr, nullptr), SQLITE_OK);
+        peer.execute("INSERT INTO TestPerson(globalId, scopeKey, name, age) VALUES('overrun-p1', 'room:overrun', 'Alice', 31)");
+        peer.execute("INSERT INTO TestPerson(globalId, scopeKey, name, age) VALUES('overrun-p2', 'room:overrun', 'Bob', 32)");
+        for (int i = 0; i < kRingCap + 8; ++i) {
+            peer.execute("INSERT INTO ScopedChild(globalId, scopeKey, label) VALUES(?, 'room:keep', ?)",
+                         {"overflow-c-" + std::to_string(i), "child-" + std::to_string(i)});
+        }
+    }
+
+    // Confirm TestPerson rows really were pruned out of the surviving ring window!
+    EXPECT_EQ(scalar_count(owner.db(), "SELECT COUNT(*) FROM AuditLog WHERE tableName = 'TestPerson'"), 0);
+    EXPECT_LE(scalar_count(owner.db(), "SELECT COUNT(*) FROM AuditLog"), kRingCap);
+
+    // Trigger xproc delivery: ring overrun MUST still wake TestPerson observers!
+    owner.handle_cross_process_notification();
+    EXPECT_GE(unscoped_table_a_fires.load(), 1);
+    EXPECT_GE(scoped_overrun_fires.load(), 1);
+    EXPECT_EQ(scoped_idle_fires.load(), 0) << "Empty unaffected scope must not spuriously fire";
+
+    owner.remove_table_observer("TestPerson", tok_all);
+}
+
+TEST(ScopedStorage, EvictScopePreservesCrossScopeLinksAndCleansCascadeUnionHlc) {
+    TempDB tmp{"evict_cross_scope_and_cascade_union"};
+    lattice::lattice_db db{lattice::configuration(tmp.str())};
+
+    // Create a union table + BEFORE DELETE cascade trigger on a custom model table
+    // matching Swift @Union cascade semantics.
+    db.db().execute(R"(
+        CREATE TABLE CascadeHolder (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            globalId TEXT UNIQUE NOT NULL,
+            scopeKey TEXT NOT NULL DEFAULT 'default',
+            payload TEXT
+        )
+    )");
+    lattice::union_descriptor udesc{"_CascadeUnion", {{"note", {{"", lattice::column_type::text}}}}};
+    db.ensure_union_table("_CascadeUnion", udesc, "CascadeHolder", "payload");
+    db.create_union_cascade_trigger("CascadeHolder", "payload", "_CascadeUnion");
+    db.ensure_virtual_link_table("_ScopedParent_mixed", "ScopedParent", /*is_list=*/true);
+
+    // Populate room:evict and room:keep with cross-scope links (room:keep -> room:evict rhs)
+    auto ev_parent = db.scoped("room:evict").add(ScopedParent{"EvP", nullptr, {}});
+    auto ev_child = db.scoped("room:evict").add(ScopedChild{"EvC"});
+    auto kp_parent = db.scoped("room:keep").add(ScopedParent{"KpP", nullptr, {}});
+    kp_parent.favorite = &ev_child;
+    kp_parent.children.push_back(&ev_child);
+    db.db().execute(
+        "INSERT INTO _ScopedParent_mixed(lhs, rhs, rhs_type, scopeKey, ord) VALUES(?, ?, 'ScopedChild', 'room:keep', 'a0000000001V')",
+        {kp_parent.global_id(), ev_child.global_id()});
+
+    // Insert CascadeHolder + _CascadeUnion rows and HLC meta for both scopes
+    const std::string ev_u_gid = "11111111-2222-4333-8444-555555555555";
+    const std::string kp_u_gid = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    db.db().execute("INSERT INTO _CascadeUnion(globalId, scopeKey, \"case\", note) VALUES(?, 'room:evict', 'note', 'ev')", {ev_u_gid});
+    db.db().execute("INSERT INTO _CascadeUnion(globalId, scopeKey, \"case\", note) VALUES(?, 'room:keep', 'note', 'kp')", {kp_u_gid});
+    db.db().execute("INSERT INTO CascadeHolder(globalId, scopeKey, payload) VALUES('h-ev', 'room:evict', ?)", {ev_u_gid});
+    db.db().execute("INSERT INTO CascadeHolder(globalId, scopeKey, payload) VALUES('h-kp', 'room:keep', ?)", {kp_u_gid});
+
+    const auto ev_u_uuid = lattice::uuid_t::from_string(ev_u_gid);
+    const auto kp_u_uuid = lattice::uuid_t::from_string(kp_u_gid);
+    std::vector<uint8_t> ev_u_blob(ev_u_uuid.bytes.begin(), ev_u_uuid.bytes.end());
+    std::vector<uint8_t> kp_u_blob(kp_u_uuid.bytes.begin(), kp_u_uuid.bytes.end());
+    db.db().execute(
+        "INSERT INTO _lattice_hlc_meta(table_name, global_id, deleted_hlc, col_hlcs) VALUES('_CascadeUnion', ?, 0, X'01')",
+        {ev_u_blob});
+    db.db().execute(
+        "INSERT INTO _lattice_hlc_meta(table_name, global_id, deleted_hlc, col_hlcs) VALUES('_CascadeUnion', ?, 0, X'02')",
+        {kp_u_blob});
+
+    const auto res = db.evict_scope("room:evict");
+    EXPECT_GE(res.union_rows_deleted, 1);
+
+    // 1. Cross-scope link rows owned by room:keep MUST survive untouched!
+    EXPECT_EQ(scalar_count(db.db(), "SELECT COUNT(*) FROM _ScopedParent_ScopedChild_favorite WHERE scopeKey = 'room:keep' AND lhs = ?",
+                           {kp_parent.global_id()}), 1);
+    EXPECT_EQ(scalar_count(db.db(), "SELECT COUNT(*) FROM _ScopedParent_ScopedChild_children WHERE scopeKey = 'room:keep' AND lhs = ?",
+                           {kp_parent.global_id()}), 1);
+    EXPECT_EQ(scalar_count(db.db(), "SELECT COUNT(*) FROM _ScopedParent_mixed WHERE scopeKey = 'room:keep' AND lhs = ?",
+                           {kp_parent.global_id()}), 1);
+
+    // 2. Cascade-deleted union row AND its _lattice_hlc_meta entry MUST be 100% gone (0 orphans),
+    //    while room:keep's union row & HLC meta stay intact!
+    EXPECT_EQ(scalar_count(db.db(), "SELECT COUNT(*) FROM _CascadeUnion WHERE globalId = ?", {ev_u_gid}), 0);
+    EXPECT_EQ(scalar_count(db.db(), "SELECT COUNT(*) FROM _lattice_hlc_meta WHERE table_name = '_CascadeUnion' AND global_id = ?", {ev_u_blob}), 0);
+    EXPECT_EQ(scalar_count(db.db(), "SELECT COUNT(*) FROM _CascadeUnion WHERE globalId = ?", {kp_u_gid}), 1);
+    EXPECT_EQ(scalar_count(db.db(), "SELECT COUNT(*) FROM _lattice_hlc_meta WHERE table_name = '_CascadeUnion' AND global_id = ?", {kp_u_blob}), 1);
+}
+
+TEST(ScopedStorage, CreateTableScopedUniqueAndSwiftBridgeScopePropagation) {
+    TempDB tmp{"create_table_and_swift_scope"};
+
+    // 1. database::create_table with is_unique=true compiles UNIQUE(scopeKey, col), not unscoped inline UNIQUE
+    {
+        lattice::database raw(tmp.str());
+        raw.create_table({
+            "RawScopedUnique",
+            {
+                {"slug", lattice::column_type::text, false, false, /*is_unique=*/true, std::nullopt, std::nullopt}
+            },
+            /*is_link_table=*/false
+        });
+        // Same slug in two different scopes MUST succeed
+        raw.execute("INSERT INTO RawScopedUnique(globalId, scopeKey, slug) VALUES('g1', 'room:a', 'shared-slug')");
+        raw.execute("INSERT INTO RawScopedUnique(globalId, scopeKey, slug) VALUES('g2', 'room:b', 'shared-slug')");
+        // Duplicate slug within same scope MUST fail
+        EXPECT_THROW(
+            raw.execute("INSERT INTO RawScopedUnique(globalId, scopeKey, slug) VALUES('g3', 'room:a', 'shared-slug')"),
+            lattice::db_error);
+    }
+
+    // 2. swift_lattice::add_in_scope & link_list::push_back propagate parent scopeKey to unmanaged children
+    {
+        TempDB swift_tmp{"swift_bridge_scope"};
+        lattice::swift_schema_entry child_entry;
+        child_entry.table_name = "SwiftChild";
+        child_entry.properties["label"] = lattice::property_descriptor{
+            "label", lattice::column_type::text, lattice::property_kind::primitive, "", "", false, false, false, false, false
+        };
+        lattice::swift_schema_entry parent_entry;
+        parent_entry.table_name = "SwiftParent";
+        parent_entry.properties["name"] = lattice::property_descriptor{
+            "name", lattice::column_type::text, lattice::property_kind::primitive, "", "", false, false, false, false, false
+        };
+        parent_entry.properties["items"] = lattice::property_descriptor{
+            "items", lattice::column_type::text, lattice::property_kind::list, "SwiftChild", "_SwiftParent_SwiftChild_items", true, false, false, false, false
+        };
+        lattice::SchemaVector schemas = {child_entry, parent_entry};
+
+        lattice::swift_configuration cfg(swift_tmp.str());
+        std::unique_ptr<lattice::swift_lattice_ref> lref(lattice::swift_lattice_ref::create(cfg, schemas));
+        auto& sl = *lref->get();
+
+        lattice::swift_dynamic_object parent_sdo;
+        parent_sdo.table_name = "SwiftParent";
+        parent_sdo.properties = parent_entry.properties;
+        parent_sdo.values["name"] = std::string("RoomParent");
+        lattice::dynamic_object parent(parent_sdo);
+        sl.add_in_scope(parent, "room:swift");
+        auto parent_rows = sl.db().query("SELECT scopeKey FROM SwiftParent");
+        ASSERT_EQ(parent_rows.size(), 1u);
+        EXPECT_EQ(std::get<std::string>(parent_rows[0].at("scopeKey")), "room:swift");
+
+        // Push an UNMANAGED child onto the managed parent's link_list
+        lattice::swift_dynamic_object child_sdo;
+        child_sdo.table_name = "SwiftChild";
+        child_sdo.properties = child_entry.properties;
+        child_sdo.values["label"] = std::string("AutoScopedChild");
+        lattice::dynamic_object_ref unmanaged_child_ref(child_sdo);
+        auto list = parent.get_link_list("items");
+#if LATTICE_HAS_FRT
+        list->push_back(unmanaged_child_ref);
+        releaseLinkListRef(list);
+#else
+        list.push_back(unmanaged_child_ref);
+#endif
+
+        auto child_rows = sl.db().query("SELECT scopeKey, label FROM SwiftChild");
+        ASSERT_EQ(child_rows.size(), 1u);
+        EXPECT_EQ(std::get<std::string>(child_rows[0].at("scopeKey")), "room:swift");
+        auto link_rows = sl.db().query("SELECT scopeKey, ord FROM _SwiftParent_SwiftChild_items");
+        ASSERT_EQ(link_rows.size(), 1u);
+        EXPECT_EQ(std::get<std::string>(link_rows[0].at("scopeKey")), "room:swift");
+        const auto ord = std::get<std::string>(link_rows[0].at("ord"));
+        EXPECT_FALSE(ord.empty());
+        EXPECT_NE(ord.back(), '0');
+    }
+}
 
 TEST(ScopedStorage, CxxErrorIsDefaultConstructible) {
     static_assert(std::is_default_constructible_v<lattice::cxx_error>,

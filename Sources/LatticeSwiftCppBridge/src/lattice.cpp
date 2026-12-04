@@ -227,6 +227,10 @@ void swift_lattice::materialize_link_shadow_conflict_cols(swift_dynamic_object& 
 }
 
 void swift_lattice::add(dynamic_object &obj) {
+    add_in_scope(obj, kDefaultScopeKey);
+}
+
+void swift_lattice::add_in_scope(dynamic_object &obj, const std::string& scope_key) {
     if (lattice_db::is_closed()) return;   // writes are multi-step (insert+manage+notify); no-op whole op when closed
     if (obj.lattice) {
         LOG_ERROR("swift_lattice", "Cannot add already managed object (table: %s)", obj.unmanaged_.table_name.c_str());
@@ -236,6 +240,7 @@ void swift_lattice::add(dynamic_object &obj) {
         LOG_ERROR("swift_lattice", "Cannot add a deleted object (table: %s)", obj.unmanaged_.table_name.c_str());
         throw std::runtime_error("Cannot add a deleted object");
     }
+    const std::string effective_scope = scope_key.empty() ? std::string(kDefaultScopeKey) : scope_key;
     auto& unmanaged_obj = obj.unmanaged_;
     const std::string& table_name = unmanaged_obj.table_name;
     auto upsert_cols = get_upsert_columns(table_name);
@@ -243,11 +248,11 @@ void swift_lattice::add(dynamic_object &obj) {
 
     // Add with optional conflict columns for upsert
     const managed<swift_dynamic_object> object = lattice_db::add(
-        std::move(unmanaged_obj), unmanaged_obj.instance_schema(), upsert_cols);
+        std::move(unmanaged_obj), unmanaged_obj.instance_schema(), upsert_cols, "", effective_scope);
 
     for (auto& [name, link] : unmanaged_obj.link_values) {
         if (!link->lattice) {
-            add(*link);
+            add_in_scope(*link, effective_scope);
         }
         managed<swift_dynamic_object*> link_field = object.get_managed_field<swift_dynamic_object*>(name);
         link_field = link->managed_.as_link();
@@ -256,7 +261,7 @@ void swift_lattice::add(dynamic_object &obj) {
         auto link_list_field = object.get_managed_field<std::vector<swift_dynamic_object*>>(name);
         for (auto& obj_ptr : list->unmanaged_) {
             if (!obj_ptr->lattice) {
-                add(*obj_ptr);
+                add_in_scope(*obj_ptr, effective_scope);
             }
             link_list_field.push_back(&obj_ptr->managed_);
         }
@@ -856,6 +861,18 @@ void swift_lattice::ensure_swift_tables(const SchemaVector &schemas)  {
 
                 // Process link_values set by the migration callback (FK-to-Link)
                 std::string parent_gid = new_ptr->get_string("globalId");
+                std::string parent_scope = kDefaultScopeKey;
+                try {
+                    auto srows = db().query("SELECT scopeKey FROM " + table_name + " WHERE id = ? LIMIT 1", {row_id});
+                    if (!srows.empty()) {
+                        auto sit = srows[0].find("scopeKey");
+                        if (sit != srows[0].end() && std::holds_alternative<std::string>(sit->second) &&
+                            !std::get<std::string>(sit->second).empty()) {
+                            parent_scope = std::get<std::string>(sit->second);
+                        }
+                    }
+                } catch (...) {}
+
                 for (auto& [link_name, link_obj_ptr] : new_ptr->impl_->unmanaged_.link_values) {
                     if (!link_obj_ptr) continue;
 
@@ -870,7 +887,7 @@ void swift_lattice::ensure_swift_tables(const SchemaVector &schemas)  {
                     std::string link_table = "_" + table_name + "_" + prop.target_table + "_" + link_name;
                     lattice_db::ensure_link_table(link_table, table_name, prop.target_table, /*is_list=*/false);
                     db().execute("INSERT OR REPLACE INTO " + link_table +
-                        " (lhs, rhs) VALUES ('" + parent_gid + "', '" + child_gid + "')");
+                        " (lhs, rhs, scopeKey) VALUES (?, ?, ?)", {parent_gid, child_gid, parent_scope});
                 }
 
                 // Process list_values set by the migration callback (FK-to-List)
@@ -891,7 +908,8 @@ void swift_lattice::ensure_swift_tables(const SchemaVector &schemas)  {
                         if (parent_gid.empty() || child_gid.empty()) continue;
                         const std::string ord = lattice_db::next_list_ord(link_table, parent_gid);
                         db().execute("INSERT OR REPLACE INTO " + link_table +
-                            " (lhs, rhs, ord) VALUES (?, ?, ?)", {parent_gid, child_gid, ord});
+                            " (lhs, rhs, scopeKey, ord) VALUES (?, ?, ?, ?)",
+                            {parent_gid, child_gid, parent_scope, ord});
                     }
                 }
 

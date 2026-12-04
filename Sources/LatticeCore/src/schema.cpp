@@ -125,7 +125,10 @@ std::vector<std::string> normalize_scoped_conflict_columns(
 std::string format_backfill_ord(int64_t rank) {
     if (rank < 0) rank = 0;
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "a%010lld", static_cast<long long>(rank));
+    // Trailing 'V' (base-62 midpoint) guarantees the key never ends in '0',
+    // satisfying canonical fractional_index::is_valid_key for midpoint splits
+    // even at ranks 10, 20, 100, ...
+    std::snprintf(buf, sizeof(buf), "a%010lldV", static_cast<long long>(rank));
     return std::string(buf);
 }
 
@@ -133,8 +136,8 @@ std::string next_ord_key(const std::string& current_max_ord) {
     if (current_max_ord.empty()) {
         return format_backfill_ord(1);
     }
-    // Fast path for the canonical backfill shape `a0000000001`..`a9999999998`.
-    if (current_max_ord.size() == 11 && current_max_ord[0] == 'a') {
+    // Fast path for the canonical backfill shape `a0000000001V`..`a9999999998V`.
+    if (current_max_ord.size() == 12 && current_max_ord[0] == 'a' && current_max_ord[11] == 'V') {
         bool all_digits = true;
         int64_t value = 0;
         for (size_t i = 1; i < 11; ++i) {
@@ -149,18 +152,19 @@ std::string next_ord_key(const std::string& current_max_ord) {
             return format_backfill_ord(value + 1);
         }
     }
-    // General ASCII COLLATE "C" successor in the base-62 alphabet `0-9A-Za-z`.
+    // General ASCII COLLATE BINARY / "C" successor in the base-62 alphabet `0-9A-Za-z`,
+    // never emitting a trailing '0' so fractional_index::midpoint always succeeds.
     static constexpr std::string_view kAlphabet =
         "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     std::string next = current_max_ord;
     const unsigned char last = static_cast<unsigned char>(next.back());
     for (char candidate : kAlphabet) {
-        if (static_cast<unsigned char>(candidate) > last) {
+        if (candidate != '0' && static_cast<unsigned char>(candidate) > last) {
             next.back() = candidate;
             return next;
         }
     }
-    // Last character is >= 'z': extending with 'V' is strictly greater in COLLATE "C"
+    // Last character is >= 'z': extending with 'V' is strictly greater in COLLATE BINARY / "C"
     // and leaves ample headroom on both sides for subsequent midpoint splits.
     next.push_back('V');
     return next;

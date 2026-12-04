@@ -734,6 +734,7 @@ private:
 public:
     // Add with schema from the object instance
     void add(dynamic_object& obj);
+    void add_in_scope(dynamic_object& obj, const std::string& scope_key);
     void add_preserving_global_id(dynamic_object& obj, const std::string& preserved_global_id);
     void add(const dynamic_object_ref& ref) {
         add(*ref.impl_);

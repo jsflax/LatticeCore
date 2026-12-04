@@ -673,7 +673,20 @@ void lattice_db::handle_cross_process_notification() {
             }
         }
 
-        LOG_DEBUG("xproc", "Found %zu new AuditLog entries from other process", rows.size());
+        const int64_t effective_cursor = std::max(cursor, updated_cursor);
+        bool ring_overran = false;
+        if (config_.local_history.mode == local_history_mode::bounded_header_ring && !rows.empty()) {
+            auto first_id_it = rows.front().find("id");
+            if (first_id_it != rows.front().end() && std::holds_alternative<int64_t>(first_id_it->second)) {
+                const int64_t first_audit_id = std::get<int64_t>(first_id_it->second);
+                if (first_audit_id > effective_cursor + 1) {
+                    ring_overran = true;
+                }
+            }
+        }
+
+        LOG_DEBUG("xproc", "Found %zu new AuditLog entries from other process (ring_overran=%d)",
+                  rows.size(), ring_overran ? 1 : 0);
 
         // Only notify THIS instance's observers. Each instance sharing the
         // same database path has its own cross-process notifier, so each
@@ -876,6 +889,31 @@ void lattice_db::handle_cross_process_notification() {
                     // self-heal cover any row missed here.
                     LOG_DEBUG("xproc", "vec0 reconcile failed for %s: %s", vec_table.c_str(), e.what());
                 }
+            }
+        }
+
+        // Bounded header ring overrun recovery: if the writer wrapped/pruned
+        // AuditLog entries between `effective_cursor + 1` and `first_audit_id - 1`,
+        // mutations on tables that had no entries in the surviving window would
+        // otherwise be silently dropped. Synthesize a broadcast refresh event
+        // `(table, "UPDATE", 0, "", "")` for every observed table not already
+        // represented in `changes`.
+        if (ring_overran) {
+            std::unordered_set<std::string> already_notified;
+            already_notified.reserve(changes.size());
+            for (const auto& c : changes) {
+                already_notified.insert(std::get<0>(c));
+            }
+            std::vector<std::string> overrun_tables;
+            {
+                std::lock_guard<std::mutex> lock(observers_mutex_);
+                for (const auto& [tbl, obs_map] : table_observers_) {
+                    if (tbl == "AuditLog" || obs_map.empty() || already_notified.count(tbl)) continue;
+                    overrun_tables.push_back(tbl);
+                }
+            }
+            for (const auto& tbl : overrun_tables) {
+                changes.emplace_back(tbl, "UPDATE", 0, "", "");
             }
         }
 
@@ -2670,7 +2708,10 @@ evict_scope_result lattice_db::evict_scope(const std::string& scope_key) {
             });
         }
 
-        // 3. Evict regular link tables (by scopeKey and by evicted lhs/rhs).
+        // 3. Evict regular link tables owned by `scope_key` (by scopeKey or evicted lhs).
+        //    Never delete by `rhs` alone: an unrelated active scope may hold a cross-scope
+        //    link pointing at an evicted rhs, and evicting `scope_key` must never corrupt
+        //    another active scope's link rows.
         for (const auto& lt : link_tables) {
             const auto q = history_quote(lt.name, '"');
             auto& hlc_keys = evicted_hlc_keys_by_table[lt.name];
@@ -2690,13 +2731,9 @@ evict_scope_result lattice_db::evict_scope(const std::string& scope_key) {
                 result.link_rows_deleted += sqlite3_changes(db_->handle());
             }
             for_each_chunk(all_evicted_gids, [&](const std::string& ph, const std::vector<column_value_t>& p) {
-                std::vector<column_value_t> both;
-                both.reserve(p.size() * 2);
-                both.insert(both.end(), p.begin(), p.end());
-                both.insert(both.end(), p.begin(), p.end());
                 auto rows = db_->query(
-                    "SELECT globalId, lhs FROM main." + q + " WHERE lhs IN (" + ph + ") OR rhs IN (" + ph + ")",
-                    both);
+                    "SELECT globalId, lhs FROM main." + q + " WHERE lhs IN (" + ph + ")",
+                    p);
                 for (const auto& r : rows) {
                     for (const char* col : {"globalId", "lhs"}) {
                         auto it = r.find(col);
@@ -2706,12 +2743,12 @@ evict_scope_result lattice_db::evict_scope(const std::string& scope_key) {
                         }
                     }
                 }
-                db_->execute("DELETE FROM main." + q + " WHERE lhs IN (" + ph + ") OR rhs IN (" + ph + ")", both);
+                db_->execute("DELETE FROM main." + q + " WHERE lhs IN (" + ph + ")", p);
                 result.link_rows_deleted += sqlite3_changes(db_->handle());
             });
         }
 
-        // 4. Evict virtual link tables (by scopeKey, evicted lhs, and evicted rhs + rhs_type).
+        // 4. Evict virtual link tables owned by `scope_key` (by scopeKey or evicted lhs only).
         for (const auto& vt : virtual_link_tables) {
             const auto q = history_quote(vt.name, '"');
             auto& hlc_keys = evicted_hlc_keys_by_table[vt.name];
@@ -2745,29 +2782,79 @@ evict_scope_result lattice_db::evict_scope(const std::string& scope_key) {
                 db_->execute("DELETE FROM main." + q + " WHERE lhs IN (" + ph + ")", p);
                 result.link_rows_deleted += sqlite3_changes(db_->handle());
             });
-            for (const auto& [model_name, gids] : evicted_gids_by_model) {
-                for_each_chunk(gids, [&](const std::string& ph, const std::vector<column_value_t>& p) {
-                    std::vector<column_value_t> vparams;
-                    vparams.reserve(p.size() + 1);
-                    vparams.push_back(model_name);
-                    vparams.insert(vparams.end(), p.begin(), p.end());
-                    auto rows = db_->query(
-                        "SELECT globalId, lhs FROM main." + q + " WHERE rhs_type = ? AND rhs IN (" + ph + ")",
-                        vparams);
-                    for (const auto& r : rows) {
-                        for (const char* col : {"globalId", "lhs"}) {
-                            auto it = r.find(col);
-                            if (it != r.end() && std::holds_alternative<std::string>(it->second)) {
-                                const auto& key = std::get<std::string>(it->second);
-                                if (!key.empty()) hlc_keys.insert(key);
+        }
+
+        // 4b. Pre-collect union table globalIds BEFORE Step 5 model deletion so
+        //     union rows removed by BEFORE DELETE cascade triggers still have
+        //     their `_lattice_hlc_meta` entries cleaned up with zero orphans.
+        std::map<std::string, int64_t> union_pre_counts;
+        for (const auto& ut : union_tables) {
+            const auto q = history_quote(ut.name, '"');
+            auto& hlc_keys = evicted_hlc_keys_by_table[ut.name];
+            if (ut.has_scope_key) {
+                auto rows = db_->query(
+                    "SELECT globalId FROM main." + q + " WHERE scopeKey = ?", {scope_key});
+                for (const auto& r : rows) {
+                    auto it = r.find("globalId");
+                    if (it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                        const auto& key = std::get<std::string>(it->second);
+                        if (!key.empty()) hlc_keys.insert(key);
+                    }
+                }
+            }
+            // Also collect any union globalIds referenced by parent model columns
+            // registered in `_lattice_meta` (`internal_table:<union>` -> `<Model>:<col>;...`).
+            try {
+                auto meta = db_->query(
+                    "SELECT value FROM main._lattice_meta WHERE key = ?",
+                    {"internal_table:" + ut.name});
+                if (!meta.empty() && std::holds_alternative<std::string>(meta[0].at("value"))) {
+                    const auto& val = std::get<std::string>(meta[0].at("value"));
+                    size_t pos = 0;
+                    while (pos < val.size()) {
+                        auto semi = val.find(';', pos);
+                        auto seg = (semi == std::string::npos) ? val.substr(pos) : val.substr(pos, semi - pos);
+                        auto colon = seg.find(':');
+                        if (colon != std::string::npos) {
+                            const std::string parent_tbl = seg.substr(0, colon);
+                            const std::string parent_col = seg.substr(colon + 1);
+                            if (db_->table_exists(parent_tbl)) {
+                                auto pcols = db_->get_table_info(parent_tbl);
+                                if (pcols.count("scopeKey") > 0 && pcols.count(parent_col) > 0) {
+                                    auto urows = db_->query(
+                                        "SELECT " + history_quote(parent_col, '"') + " AS ugid FROM main." +
+                                        history_quote(parent_tbl, '"') +
+                                        " WHERE scopeKey = ? AND " + history_quote(parent_col, '"') + " IS NOT NULL",
+                                        {scope_key});
+                                    for (const auto& ur : urows) {
+                                        auto uit = ur.find("ugid");
+                                        if (uit != ur.end() && std::holds_alternative<std::string>(uit->second)) {
+                                            const auto& ugid = std::get<std::string>(uit->second);
+                                            if (!ugid.empty()) hlc_keys.insert(ugid);
+                                        }
+                                    }
+                                }
                             }
                         }
+                        pos = (semi == std::string::npos) ? val.size() : semi + 1;
                     }
-                    db_->execute("DELETE FROM main." + q + " WHERE rhs_type = ? AND rhs IN (" + ph + ")", vparams);
-                    result.link_rows_deleted += sqlite3_changes(db_->handle());
-                });
+                }
+            } catch (...) {}
+            auto pre_cnt = db_->query("SELECT COUNT(*) AS c FROM main." + q);
+            if (!pre_cnt.empty() && std::holds_alternative<int64_t>(pre_cnt[0].at("c"))) {
+                union_pre_counts[ut.name] = std::get<int64_t>(pre_cnt[0].at("c"));
             }
         }
+
+        auto escape_like = [](const std::string& s) {
+            std::string out;
+            out.reserve(s.size() + 4);
+            for (char c : s) {
+                if (c == '\\' || c == '%' || c == '_') out.push_back('\\');
+                out.push_back(c);
+            }
+            return out;
+        };
 
         // 5. Evict model tables (fires FTS5, single-geo R*Tree, vec0, and union cascade triggers)
         //    plus explicit defensive vec0 cleanup so zero vec0 orphans remain.
@@ -2779,8 +2866,8 @@ evict_scope_result lattice_db::evict_scope(const std::string& scope_key) {
             // Count matching vec0 rows before DELETE so result.vec_rows_deleted reflects
             // both trigger-cleaned and defensively cleaned vec0 entries.
             auto vec_tables = db_->query(
-                "SELECT name FROM main.sqlite_master WHERE type='table' AND name LIKE ?",
-                {"_" + mt.name + "_%_vec"});
+                "SELECT name FROM main.sqlite_master WHERE type='table' AND name LIKE ? ESCAPE '\\'",
+                {"\\_" + escape_like(mt.name) + "\\_%\\_vec"});
             std::vector<std::string> vec_table_names;
             for (const auto& vrow : vec_tables) {
                 auto vit = vrow.find("name");
@@ -2815,22 +2902,21 @@ evict_scope_result lattice_db::evict_scope(const std::string& scope_key) {
             }
         }
 
-        // 6. Evict any remaining union table rows belonging to `scope_key`.
+        // 6. Evict any remaining union table rows belonging to `scope_key` and
+        //    tally both cascade-deleted and directly deleted union rows.
         for (const auto& ut : union_tables) {
-            if (!ut.has_scope_key) continue;
             const auto q = history_quote(ut.name, '"');
-            auto& hlc_keys = evicted_hlc_keys_by_table[ut.name];
-            auto rows = db_->query(
-                "SELECT globalId FROM main." + q + " WHERE scopeKey = ?", {scope_key});
-            for (const auto& r : rows) {
-                auto it = r.find("globalId");
-                if (it != r.end() && std::holds_alternative<std::string>(it->second)) {
-                    const auto& key = std::get<std::string>(it->second);
-                    if (!key.empty()) hlc_keys.insert(key);
+            if (ut.has_scope_key) {
+                db_->execute("DELETE FROM main." + q + " WHERE scopeKey = ?", {scope_key});
+            }
+            auto post_cnt = db_->query("SELECT COUNT(*) AS c FROM main." + q);
+            if (!post_cnt.empty() && std::holds_alternative<int64_t>(post_cnt[0].at("c"))) {
+                const int64_t post = std::get<int64_t>(post_cnt[0].at("c"));
+                const int64_t pre = union_pre_counts[ut.name];
+                if (pre > post) {
+                    result.union_rows_deleted += (pre - post);
                 }
             }
-            db_->execute("DELETE FROM main." + q + " WHERE scopeKey = ?", {scope_key});
-            result.union_rows_deleted += sqlite3_changes(db_->handle());
         }
 
         // 7. Evict `_lattice_hlc_meta` entries for all evicted model/link/union/geo rows.

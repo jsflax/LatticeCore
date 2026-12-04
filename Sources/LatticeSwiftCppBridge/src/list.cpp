@@ -46,7 +46,7 @@ link_list::element_proxy& link_list::element_proxy::operator=(const dynamic_obje
         if (o.is_managed()) {
             list->managed_[idx] = &o.impl_->managed_;
         } else {
-            list->lattice->add(*o.impl_.get());
+            list->lattice->add_in_scope(*o.impl_.get(), list->managed_.scope_key_);
             list->managed_[idx] = &o.impl_->managed_;
         }
     } else {
@@ -103,7 +103,7 @@ void link_list::push_back(const dynamic_object_ref& obj) {
             bool own_txn = !db.is_in_transaction();
             if (own_txn) db.begin_transaction();
             try {
-                lattice->add(*obj.impl_.get());
+                lattice->add_in_scope(*obj.impl_.get(), managed_.scope_key_);
                 managed_.push_back(&obj.impl_->managed_);
                 if (own_txn) db.commit();
             } catch (...) {

@@ -5491,7 +5491,7 @@ public:
                         db_->execute(
                             "WITH ranked AS ("
                             "  SELECT rowid AS rid, "
-                            "         'a' || printf('%010d', ROW_NUMBER() OVER (PARTITION BY lhs ORDER BY rowid)) AS new_ord "
+                            "         'a' || printf('%010d', ROW_NUMBER() OVER (PARTITION BY lhs ORDER BY rowid)) || 'V' AS new_ord "
                             "  FROM " + link_table_name +
                             ") "
                             "UPDATE " + link_table_name + " "
@@ -5588,7 +5588,7 @@ public:
                         db_->execute(
                             "WITH ranked AS ("
                             "  SELECT rowid AS rid, "
-                            "         'a' || printf('%010d', ROW_NUMBER() OVER (PARTITION BY lhs ORDER BY rowid)) AS new_ord "
+                            "         'a' || printf('%010d', ROW_NUMBER() OVER (PARTITION BY lhs ORDER BY rowid)) || 'V' AS new_ord "
                             "  FROM " + link_table_name +
                             ") "
                             "UPDATE " + link_table_name + " "
@@ -9957,6 +9957,35 @@ public:
                                 probe = db_ptr->query_read(
                                     "SELECT id, globalId, scopeKey FROM \"" + tbl + "\" WHERE globalId = ? LIMIT 1",
                                     {gid});
+                            } else if (cfn.empty()) {
+                                // Bounded header ring overrun broadcast refresh (row_id == 0, gid == "", cfn == ""):
+                                // re-sync this scope's known row membership and deliver if membership
+                                // changed or this scope currently holds rows (covering INSERT into empty
+                                // scope, UPDATE of existing rows, and DELETE of last row).
+                                std::unordered_set<int64_t> refreshed_ids;
+                                std::unordered_set<std::string> refreshed_gids;
+                                auto refreshed = db_ptr->query_read(
+                                    "SELECT id, globalId FROM \"" + tbl + "\" WHERE scopeKey = ?",
+                                    {target_scope});
+                                for (const auto& r : refreshed) {
+                                    auto id_it = r.find("id");
+                                    if (id_it != r.end() && std::holds_alternative<int64_t>(id_it->second)) {
+                                        refreshed_ids.insert(std::get<int64_t>(id_it->second));
+                                    }
+                                    auto gid_it = r.find("globalId");
+                                    if (gid_it != r.end() && std::holds_alternative<std::string>(gid_it->second)) {
+                                        refreshed_gids.insert(std::get<std::string>(gid_it->second));
+                                    }
+                                }
+                                const bool membership_changed =
+                                    refreshed_ids != state->known_row_ids ||
+                                    refreshed_gids != state->known_global_ids;
+                                state->known_row_ids = std::move(refreshed_ids);
+                                state->known_global_ids = std::move(refreshed_gids);
+                                if (membership_changed || !state->known_row_ids.empty()) {
+                                    filtered.push_back(ev);
+                                }
+                                continue;
                             } else {
                                 // Broadcast internal-table parent UPDATE (row_id == 0, gid == ""):
                                 // deliver only if this scope currently holds at least one row.
@@ -10305,12 +10334,13 @@ managed<T*, std::enable_if_t<is_model<T>::value>>::operator=(managed<T>* obj) {
         return operator=(nullptr);
     }
 
-    // If the object isn't in the database yet, bind it
+    // If the object isn't in the database yet, bind it (inheriting parent's scopeKey)
     if (!obj->is_valid() && lattice != nullptr) {
+        const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
         if constexpr(has_instance_schema<T>::value) {
-            lattice->bind_managed(*obj, obj->instance_schema());
+            lattice->bind_managed(*obj, obj->instance_schema(), {}, "", effective_scope);
         } else {
-            lattice->bind_managed(*obj, managed<T>::schema());
+            lattice->bind_managed(*obj, managed<T>::schema(), {}, "", effective_scope);
         }
     }
 
@@ -10330,9 +10360,10 @@ managed<T*, std::enable_if_t<is_model<T>::value>>::operator=(managed<T*> obj) {
         return operator=(nullptr);
     }
 
-    // If the object isn't in the database yet, bind it
+    // If the object isn't in the database yet, bind it (inheriting parent's scopeKey)
     if (!obj->is_valid() && lattice != nullptr) {
-        lattice->bind_managed(*obj, managed<T>::schema());
+        const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+        lattice->bind_managed(*obj, managed<T>::schema(), {}, "", effective_scope);
     }
 
     if (is_bound() && obj->is_valid()) {
@@ -10646,8 +10677,10 @@ typename managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::element
 managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::element_proxy::operator=(const T& obj) {
     if (!list_->is_bound() || !list_->lattice) return *this;
 
-    // Add the new object to the database
-    auto added = list_->lattice->template add<T>(obj);
+    // Add the new object to the database (inheriting parent's scopeKey)
+    const std::string effective_scope = list_->scope_key_.empty()
+        ? std::string(kDefaultScopeKey) : list_->scope_key_;
+    auto added = list_->lattice->add(obj, managed<T>::schema(), {}, "", effective_scope);
     list_->replace_link_at(index_, added.global_id());
 
     return *this;

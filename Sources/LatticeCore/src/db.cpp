@@ -641,6 +641,7 @@ void database::create_table(const table_schema& schema) {
         first = false;
     }
 
+    std::vector<std::string> scoped_unique_cols;
     for (const auto& col : schema.columns) {
         // Skip id, globalId, and scopeKey - they're already added above for non-link tables
         if (!schema.is_link_table &&
@@ -662,12 +663,19 @@ void database::create_table(const table_schema& schema) {
             sql << " NOT NULL";
         }
         if (col.is_unique) {
-            sql << " UNIQUE";
+            if (!schema.is_link_table && col.name != "globalId" && col.name != "scopeKey") {
+                scoped_unique_cols.push_back(col.name);
+            } else {
+                sql << " UNIQUE";
+            }
         }
         if (col.foreign_key_table) {
             sql << " REFERENCES " << *col.foreign_key_table
                 << "(" << col.foreign_key_column.value_or("id") << ")";
         }
+    }
+    for (const auto& col_name : scoped_unique_cols) {
+        sql << ", UNIQUE(scopeKey, " << col_name << ")";
     }
 
     sql << ")";

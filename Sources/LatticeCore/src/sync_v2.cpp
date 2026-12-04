@@ -677,6 +677,13 @@ int64_t outbox_v2::enqueue(database& db,
                                         merged_in_place = true;
                                         break;
                                     }
+                                } else if (it->opcode() == instr_opcode::scope_enter) {
+                                    auto& prev = std::get<instr_scope_enter>(it->payload);
+                                    if (prev.table_id == upd.table_id && prev.global_id == upd.global_id) {
+                                        merge_column_mutations(prev.columns, upd.columns);
+                                        merged_in_place = true;
+                                        break;
+                                    }
                                 } else if (it->opcode() == instr_opcode::erase_object) {
                                     const auto& prev = std::get<instr_erase_object>(it->payload);
                                     if (prev.table_id == upd.table_id && prev.global_id == upd.global_id) {
@@ -1338,8 +1345,12 @@ bool sync_v2_applier::apply_instruction(database& db,
                            {gid_str});
             }
             const bool removed = db.changes() > 0;
-            // Clear local HLC meta so future ScopeEnter / bootstrap re-materializes cleanly
-            delete_row_hlc_meta(db, table.name, v.global_id);
+            // Clear local HLC meta ONLY when a row in this scope was actually removed;
+            // if the row already moved to another subscribed scope (ScopeEnter arrived
+            // first), leaving meta intact preserves HLC state for the live moved row.
+            if (removed) {
+                delete_row_hlc_meta(db, table.name, v.global_id);
+            }
             return removed;
         }
 
@@ -1841,7 +1852,6 @@ void synchronizer_v2::on_transport_close(int /*code*/, const std::string& /*reas
 }
 
 void synchronizer_v2::handle_hello_ack(const wire_v2::msg_hello_ack& msg) {
-    std::vector<std::string> scopes_to_sub;
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         clock_.observe_remote(msg.server_hlc);
@@ -1856,14 +1866,20 @@ void synchronizer_v2::handle_hello_ack(const wire_v2::msg_hello_ack& msg) {
         } else {
             schema_.clear_server_map();
         }
-        scopes_to_sub.assign(desired_scopes_.begin(), desired_scopes_.end());
-        std::sort(scopes_to_sub.begin(), scopes_to_sub.end());
     }
 
     set_state(sync_v2_state::ready);
 
-    if (!scopes_to_sub.empty()) {
-        send_subscribe_for_scopes(scopes_to_sub);
+    // Re-acquire mutex_ after user on_state_change_(ready) callback so any
+    // unsubscribe()/disconnect() made by the callback is respected safely.
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (!is_ready()) return;
+        std::vector<std::string> scopes_to_sub(desired_scopes_.begin(), desired_scopes_.end());
+        std::sort(scopes_to_sub.begin(), scopes_to_sub.end());
+        if (!scopes_to_sub.empty()) {
+            send_subscribe_for_scopes(scopes_to_sub);
+        }
     }
     upload_pending();
 }
@@ -1883,7 +1899,10 @@ void synchronizer_v2::handle_sub_ack(const wire_v2::msg_sub_ack& msg) {
             switch (entry.status) {
                 case wire_v2::sub_status::stream:
                     rec.state = scope_state::active;
-                    rec.watermark_seq = std::max(rec.watermark_seq, entry.watermark_seq);
+                    // Do NOT jump watermark_seq forward to entry.watermark_seq here:
+                    // Branch 1 already has rec.watermark_seq == entry.watermark_seq,
+                    // while Branch 2 must keep rec.watermark_seq until the incremental
+                    // STREAM_TX frames actually arrive and commit locally.
                     break;
                 case wire_v2::sub_status::bootstrap:
                     rec.state = scope_state::bootstrapping;
@@ -1931,6 +1950,8 @@ void synchronizer_v2::handle_bootstrap_chunk(const wire_v2::msg_bootstrap_chunk&
 
 void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg) {
     size_t applied_count = 0;
+    uint64_t final_watermark = msg.watermark_seq;
+    std::vector<std::pair<uint64_t, size_t>> replayed_streams;
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         auto it = active_bootstraps_.find(msg.scope_key);
@@ -1944,15 +1965,33 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
         bootstrap_buffer buf = std::move(it->second);
         active_bootstraps_.erase(it);
 
+        // Sort any STREAM_TX messages buffered while this bootstrap was in flight.
+        std::stable_sort(buf.buffered_stream_txs.begin(), buf.buffered_stream_txs.end(),
+                         [](const wire_v2::msg_stream_tx& a, const wire_v2::msg_stream_tx& b) {
+                             return a.scope_seq < b.scope_seq;
+                         });
+
         // Atomic scope replacement inside ONE SQLite transaction:
         // 1. Evict stale local rows for this scope (outbox-suppressed).
         // 2. Apply all staged snapshot instructions.
-        // 3. Re-overlay any pending local outbox instructions for this scope so
+        // 3. Replay any buffered STREAM_TX with scope_seq > snapshot watermark.
+        // 4. Re-overlay any pending local outbox instructions for this scope so
         //    un-ACKed offline local edits merge cleanly on top of the snapshot via HLC.
-        // 4. Persist watermark_seq and mark scope active.
+        // 5. Persist final contiguous watermark_seq and mark scope active.
         transaction txn(db_);
         sync_v2_applier::evict_scope_local(db_, schema_, buf.scope_key);
         applied_count = sync_v2_applier::apply_batch(db_, schema_, buf.scope_key, buf.instructions, true);
+
+        final_watermark = buf.watermark_seq;
+        for (const auto& stx : buf.buffered_stream_txs) {
+            if (stx.scope_seq <= final_watermark) continue;
+            const size_t stx_applied = sync_v2_applier::apply_batch(
+                db_, schema_, buf.scope_key, stx.instructions, true);
+            if (stx.scope_seq == final_watermark + 1) {
+                final_watermark = stx.scope_seq;
+            }
+            replayed_streams.emplace_back(stx.scope_seq, stx_applied);
+        }
 
         const auto pending_local = outbox_v2::read_all(db_, buf.scope_key);
         for (const auto& pending : pending_local) {
@@ -1961,7 +2000,7 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
 
         scope_record rec = read_scope_record(db_, buf.scope_key)
             .value_or(scope_record{buf.scope_key, 0, scope_state::active, 0.0, false});
-        rec.watermark_seq = buf.watermark_seq;
+        rec.watermark_seq = final_watermark;
         rec.state = scope_state::active;
         rec.last_accessed_at = now_unix_seconds();
         upsert_scope_record(db_, rec);
@@ -1969,12 +2008,19 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
         txn.commit();
     }
 
-    on_bootstrap_complete_fn cb;
+    on_bootstrap_complete_fn bcb;
+    on_stream_tx_fn scb;
     {
         std::lock_guard<std::mutex> lock(callback_mutex_);
-        cb = on_bootstrap_complete_;
+        bcb = on_bootstrap_complete_;
+        scb = on_stream_tx_;
     }
-    if (cb) cb(msg.scope_key, msg.watermark_seq, applied_count);
+    if (bcb) bcb(msg.scope_key, final_watermark, applied_count);
+    if (scb) {
+        for (const auto& [seq, cnt] : replayed_streams) {
+            scb(msg.scope_key, seq, cnt);
+        }
+    }
 }
 
 void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
@@ -1983,12 +2029,26 @@ void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         clock_.observe_remote(msg.tx_hlc);
 
+        // If a bootstrap is currently in flight for this scope, buffer live
+        // STREAM_TX messages past the snapshot watermark so BOOTSTRAP_END
+        // replays them atomically after snapshot replacement instead of wiping them.
+        auto bit = active_bootstraps_.find(msg.scope_key);
+        if (bit != active_bootstraps_.end()) {
+            if (msg.scope_seq > bit->second.watermark_seq) {
+                bit->second.buffered_stream_txs.push_back(msg);
+            }
+            return;
+        }
+
         transaction txn(db_);
         applied_count = sync_v2_applier::apply_batch(db_, schema_, msg.scope_key, msg.instructions, true);
 
         scope_record rec = read_scope_record(db_, msg.scope_key)
             .value_or(scope_record{msg.scope_key, 0, scope_state::active, 0.0, false});
-        rec.watermark_seq = std::max(rec.watermark_seq, msg.scope_seq);
+        // Advance watermark only when contiguous so a gap never skips unreceived seqs.
+        if (msg.scope_seq == rec.watermark_seq + 1) {
+            rec.watermark_seq = msg.scope_seq;
+        }
         rec.state = scope_state::active;
         rec.last_accessed_at = now_unix_seconds();
         upsert_scope_record(db_, rec);
@@ -2013,10 +2073,16 @@ void synchronizer_v2::handle_ack(const wire_v2::msg_ack& msg) {
         // Immediately truncate outbox rows <= acked_tx_id for this scope (0 rows at rest on ACK!)
         outbox_v2::ack_through(db_, msg.scope_key, static_cast<int64_t>(msg.acked_tx_id));
 
+        // Only advance watermark_seq on ACK when strictly contiguous (watermark + 1).
+        // Never jump over unreceived peer commits (e.g. client at 50, peer committed 51/52,
+        // client receives ACK(53) before STREAM_TX(51,52)): jumping to 53 would cause
+        // reconnect SUBSCRIBE(53) to hit Branch 1 and permanently lose 51 and 52.
         if (msg.scope_seq > 0) {
             scope_record rec = read_scope_record(db_, msg.scope_key)
                 .value_or(scope_record{msg.scope_key, 0, scope_state::active, 0.0, false});
-            rec.watermark_seq = std::max(rec.watermark_seq, msg.scope_seq);
+            if (msg.scope_seq == rec.watermark_seq + 1) {
+                rec.watermark_seq = msg.scope_seq;
+            }
             rec.last_accessed_at = now_unix_seconds();
             upsert_scope_record(db_, rec);
         }

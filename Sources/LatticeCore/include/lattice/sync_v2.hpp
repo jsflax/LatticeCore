@@ -348,6 +348,7 @@ private:
         hlc_t snapshot_hlc = 0;
         uint64_t expected_chunk_index = 0;
         std::vector<wire_v2::instruction> instructions;
+        std::vector<wire_v2::msg_stream_tx> buffered_stream_txs;
     };
 
     void set_state(sync_v2_state next);

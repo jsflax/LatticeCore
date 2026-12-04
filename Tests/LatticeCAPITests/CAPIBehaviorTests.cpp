@@ -2400,3 +2400,70 @@ TEST(CAPISyncV2, EnableSyncV2EphemeralSidebandAndAuthRefreshOverMockWs) {
     lattice_set_network_factory(nullptr);
     lattice_network_factory_release(factory);
 }
+
+TEST(CAPISyncV2, ReleaseWithoutCloseTearsDownSyncV2Cleanly) {
+    struct TeardownWs {
+        lattice_websocket_client_t* client = nullptr;
+        lattice_websocket_state_t state = LATTICE_WS_CLOSED;
+        int disconnect_calls = 0;
+    } ws_ctx;
+
+    lattice_network_factory_t* factory = lattice_network_factory_create(
+        &ws_ctx,
+        [](void* ud) -> lattice_websocket_client_t* {
+            auto* ctx = static_cast<TeardownWs*>(ud);
+            ctx->client = lattice_websocket_client_create(
+                ctx,
+                [](void* u, const char*, const char*) {
+                    auto* c = static_cast<TeardownWs*>(u);
+                    c->state = LATTICE_WS_OPEN;
+                    lattice_websocket_client_trigger_on_open(c->client);
+                },
+                [](void* u) {
+                    auto* c = static_cast<TeardownWs*>(u);
+                    c->state = LATTICE_WS_CLOSED;
+                    c->disconnect_calls++;
+                },
+                [](void* u) -> lattice_websocket_state_t {
+                    return static_cast<TeardownWs*>(u)->state;
+                },
+                [](void*, lattice_websocket_msg_type_t, const uint8_t*, size_t) {});
+            return ctx->client;
+        },
+        nullptr);
+    ASSERT_NE(factory, nullptr);
+    lattice_set_network_factory(factory);
+
+    PersonSchema schema;
+    lattice_db_t* db = lattice_db_create_with_schemas(nullptr, &schema.schema, 1);
+    ASSERT_NE(db, nullptr);
+
+    bool observer_destroyed = false;
+    uint64_t tok = lattice_sync_v2_observe_ephemeral(
+        db,
+        &observer_destroyed,
+        [](void*, const lattice_ephemeral_delta_t*) {},
+        [](void* ctx) { *static_cast<bool*>(ctx) = true; });
+    ASSERT_NE(tok, 0u);
+
+    lattice_sync_v2_options_t opts;
+    lattice_sync_v2_options_init(&opts);
+    opts.wss_endpoint = "wss://sync.example.com/sync/v2";
+    opts.client_id = "teardown-test";
+    ASSERT_EQ(lattice_db_enable_sync_v2(db, &opts), LATTICE_OK);
+
+    // Hold a scoped view retaining `db`, release `db` WITHOUT lattice_db_close,
+    // then release `scoped` -> final release MUST disconnect sync_v2 and run destroy callback!
+    lattice_scoped_t* scoped = lattice_scoped_create(db, "room:release-check");
+    ASSERT_NE(scoped, nullptr);
+    lattice_db_release(db);
+    EXPECT_FALSE(observer_destroyed);
+    EXPECT_EQ(ws_ctx.disconnect_calls, 0);
+
+    lattice_scoped_release(scoped);
+    EXPECT_TRUE(observer_destroyed);
+    EXPECT_GE(ws_ctx.disconnect_calls, 1);
+
+    lattice_set_network_factory(nullptr);
+    lattice_network_factory_release(factory);
+}

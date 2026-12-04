@@ -194,6 +194,9 @@ extern "C" void lattice_db_release(lattice_db_t* db) {
     if (!db) return;
     auto* ref = reinterpret_cast<lattice_db_internal*>(db);
     if (ref->release()) {
+        try {
+            capi_teardown_sync_v2(bridge_ref(ref).get());
+        } catch (...) {}
         delete ref;
     }
 }
@@ -3856,6 +3859,12 @@ std::shared_ptr<capi_sync_v2_slot> find_sync_v2_slot(lattice::swift_lattice* imp
     return it == g_sync_v2_slots.end() ? nullptr : it->second;
 }
 
+std::shared_ptr<lattice::synchronizer_v2> snapshot_sync_v2(lattice::swift_lattice* impl) {
+    std::lock_guard<std::mutex> lock(g_sync_v2_mutex);
+    auto it = g_sync_v2_slots.find(impl);
+    return (it == g_sync_v2_slots.end() || !it->second) ? nullptr : it->second->sync;
+}
+
 void dispatch_ephemeral_to_slot(const std::weak_ptr<capi_sync_v2_slot>& weak_slot,
                                 const lattice::wire_v2::msg_ephemeral_delta& msg) {
     auto slot = weak_slot.lock();
@@ -3970,18 +3979,22 @@ struct lattice_scoped {
 static void capi_teardown_sync_v2(lattice::swift_lattice* impl) noexcept {
     if (!impl) return;
     std::shared_ptr<capi_sync_v2_slot> slot;
+    std::shared_ptr<lattice::synchronizer_v2> old_sync;
     {
         std::lock_guard<std::mutex> lock(g_sync_v2_mutex);
         auto it = g_sync_v2_slots.find(impl);
         if (it == g_sync_v2_slots.end()) return;
         slot = std::move(it->second);
         g_sync_v2_slots.erase(it);
+        if (slot) {
+            old_sync = std::move(slot->sync);
+        }
+    }
+    if (old_sync) {
+        try { old_sync->disconnect(); } catch (...) {}
+        old_sync.reset();
     }
     if (!slot) return;
-    if (slot->sync) {
-        try { slot->sync->disconnect(); } catch (...) {}
-        slot->sync.reset();
-    }
     std::vector<capi_ephemeral_observer> obs;
     {
         std::lock_guard<std::mutex> lock(slot->obs_mutex);
@@ -4038,9 +4051,7 @@ extern "C" lattice_scoped_t* lattice_scoped_create(lattice_db_t* db, const char*
 extern "C" void lattice_scoped_release(lattice_scoped_t* scoped) {
     if (!scoped) return;
     if (scoped->db_ref) {
-        if (scoped->db_ref->release()) {
-            delete scoped->db_ref;
-        }
+        lattice_db_release(reinterpret_cast<lattice_db_t*>(scoped->db_ref));
     }
     delete scoped;
 }
@@ -4206,12 +4217,14 @@ extern "C" lattice_status_t lattice_db_enable_sync_v2(
             dispatch_ephemeral_to_slot(weak_slot, delta);
         });
 
+        std::shared_ptr<lattice::synchronizer_v2> old_sync;
         {
             std::lock_guard<std::mutex> lock(g_sync_v2_mutex);
-            if (slot->sync) {
-                slot->sync->disconnect();
-            }
+            old_sync = std::move(slot->sync);
             slot->sync = sync;
+        }
+        if (old_sync) {
+            old_sync->disconnect();
         }
 
         sync->connect();
@@ -4229,11 +4242,16 @@ extern "C" lattice_status_t lattice_db_disable_sync_v2(lattice_db_t* db) {
     }
     try {
         auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
-        auto slot = find_sync_v2_slot(impl);
-        if (slot && slot->sync) {
-            slot->sync->disconnect();
+        std::shared_ptr<lattice::synchronizer_v2> old_sync;
+        {
             std::lock_guard<std::mutex> lock(g_sync_v2_mutex);
-            slot->sync.reset();
+            auto it = g_sync_v2_slots.find(impl);
+            if (it != g_sync_v2_slots.end() && it->second) {
+                old_sync = std::move(it->second->sync);
+            }
+        }
+        if (old_sync) {
+            old_sync->disconnect();
         }
         return LATTICE_OK;
     } catch (const std::exception& e) {
@@ -4263,9 +4281,9 @@ extern "C" lattice_status_t lattice_sync_v2_subscribe(
         }
 
         auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
-        auto slot = find_sync_v2_slot(impl);
-        if (slot && slot->sync) {
-            slot->sync->subscribe(scopes);
+        auto sync = snapshot_sync_v2(impl);
+        if (sync) {
+            sync->subscribe(scopes);
         } else {
             lattice::ensure_sync_v2_tables(impl->db());
             const double now_s = std::chrono::duration<double>(
@@ -4306,9 +4324,9 @@ extern "C" lattice_status_t lattice_sync_v2_unsubscribe(
         }
 
         auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
-        auto slot = find_sync_v2_slot(impl);
-        if (slot && slot->sync) {
-            slot->sync->unsubscribe(scopes);
+        auto sync = snapshot_sync_v2(impl);
+        if (sync) {
+            sync->unsubscribe(scopes);
         } else {
             lattice::ensure_sync_v2_tables(impl->db());
             const double now_s = std::chrono::duration<double>(
@@ -4339,9 +4357,9 @@ extern "C" lattice_status_t lattice_evict_scope(lattice_db_t* db, const char* sc
     }
     try {
         auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
-        auto slot = find_sync_v2_slot(impl);
-        if (slot && slot->sync) {
-            slot->sync->evict_scope(scope_key);
+        auto sync = snapshot_sync_v2(impl);
+        if (sync) {
+            sync->evict_scope(scope_key);
         } else {
             lattice::ensure_sync_v2_tables(impl->db());
             auto schema_map = build_schema_intern_map(impl);
@@ -4381,8 +4399,8 @@ extern "C" lattice_status_t lattice_sync_v2_send_ephemeral(
         }
 
         auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
-        auto slot = find_sync_v2_slot(impl);
-        if (!slot || !slot->sync) {
+        auto sync = snapshot_sync_v2(impl);
+        if (!sync) {
             set_error("sync v2 is not enabled on this database");
             return LATTICE_ERROR_INVALID_ARGUMENT;
         }
@@ -4394,7 +4412,7 @@ extern "C" lattice_status_t lattice_sync_v2_send_ephemeral(
             payload.assign(d.payload, d.payload + d.payload_size);
         }
 
-        if (!slot->sync->send_ephemeral_delta(d.scope_key, stream_id, d.seq, payload)) {
+        if (!sync->send_ephemeral_delta(d.scope_key, stream_id, d.seq, payload)) {
             set_error("sync v2 transport is not ready");
             return LATTICE_ERROR_DATABASE;
         }
@@ -4423,9 +4441,9 @@ extern "C" uint64_t lattice_sync_v2_observe_ephemeral(
             std::lock_guard<std::mutex> lock(slot->obs_mutex);
             slot->observers.push_back({token, context, callback, destroy});
         }
-        if (slot->sync) {
+        if (auto sync = snapshot_sync_v2(impl)) {
             std::weak_ptr<capi_sync_v2_slot> weak_slot = slot;
-            slot->sync->set_on_ephemeral_delta([weak_slot](const lattice::wire_v2::msg_ephemeral_delta& delta) {
+            sync->set_on_ephemeral_delta([weak_slot](const lattice::wire_v2::msg_ephemeral_delta& delta) {
                 dispatch_ephemeral_to_slot(weak_slot, delta);
             });
         }
@@ -4512,13 +4530,13 @@ extern "C" lattice_status_t lattice_sync_v2_refresh_auth(
     }
     try {
         auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
-        auto slot = find_sync_v2_slot(impl);
-        if (!slot || !slot->sync) {
+        auto sync = snapshot_sync_v2(impl);
+        if (!sync) {
             set_error("sync v2 is not enabled on this database");
             return LATTICE_ERROR_INVALID_ARGUMENT;
         }
         const std::string tok = auth_token ? auth_token : "";
-        if (!slot->sync->refresh_auth(static_cast<lattice::wire_v2::auth_mode>(auth_mode), tok)) {
+        if (!sync->refresh_auth(static_cast<lattice::wire_v2::auth_mode>(auth_mode), tok)) {
             set_error("sync v2 transport is not ready");
             return LATTICE_ERROR_DATABASE;
         }

@@ -800,4 +800,283 @@ TEST(SyncV2ConvergenceTests, UnionGeoScopeEnterSubInstructionsAndZeroOrphanEvict
     EXPECT_EQ(outbox_v2::count(db), 0);
 }
 
+TEST(SyncV2ConvergenceTests, AckNonContiguousWatermarkDoesNotSkipPeerCommits) {
+    database db(":memory:");
+    create_test_tables(db);
+    auto schema = make_test_schema();
+    auto transport = std::make_unique<mock_sync_transport>();
+    mock_sync_transport* mock = transport.get();
+
+    sync_v2_config cfg;
+    cfg.websocket_url = "wss://sync.example.com/sync/v2";
+    cfg.client_id = "peer-a";
+    cfg.initial_scopes = {"room:gap"};
+    synchronizer_v2 sync(db, schema, cfg, std::move(transport));
+
+    // Seed local watermark at 50
+    upsert_scope_record(db, scope_record{"room:gap", 50, scope_state::active, 0.0, false});
+    sync.connect();
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 1, msg_hello_ack{pack_hlc(1000, 0), 1u, kCapIntern, kMaxUncompressedFrameBytes, {}}
+    })));
+
+    // Branch 2 SUB_ACK reports head_seq=52 before STREAM_TX(51,52) arrive -> watermark MUST stay 50!
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 2, msg_sub_ack{{{"room:gap", sub_status::stream, 52, ""}}}
+    })));
+    EXPECT_EQ(sync.get_scope_record("room:gap")->watermark_seq, 50u);
+
+    // Client uploads local tx; server commits at scope_seq=53 (after peer commits 51, 52)
+    // and ACKs 53 before STREAM_TX(51, 52) arrive. Watermark MUST stay 50 (no jump to 53!).
+    const uint64_t tid = schema.local_table_id("Room");
+    const uint64_t cid_title = schema.local_col_id("Room", "title");
+    const l_uuid u_local = l_uuid::from_string("81000000-0000-0000-0000-000000000001");
+    const l_uuid u_peer1 = l_uuid::from_string("81000000-0000-0000-0000-000000000002");
+    const l_uuid u_peer2 = l_uuid::from_string("81000000-0000-0000-0000-000000000003");
+    const int64_t tx1 = sync.enqueue_local_tx(
+        "room:gap",
+        {instruction{instr_insert_object{tid, u_local, pack_hlc(1010, 0), 1u,
+                                         {{cid_title, wire_value{std::string("mine")}, pack_hlc(1010, 0), 1u}}}}},
+        true);
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 3, msg_ack{static_cast<uint64_t>(tx1), "room:gap", 53, pack_hlc(1011, 0)}
+    })));
+    EXPECT_EQ(outbox_v2::count(db), 0);
+    EXPECT_EQ(sync.get_scope_record("room:gap")->watermark_seq, 50u);
+
+    // Contiguous peer STREAM_TX(51), STREAM_TX(52), STREAM_TX(53) advance watermark cleanly
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 0, msg_stream_tx{"room:gap", 51, pack_hlc(1005, 0), 2u,
+            {instruction{instr_insert_object{tid, u_peer1, pack_hlc(1005, 0), 2u,
+                                             {{cid_title, wire_value{std::string("p1")}, pack_hlc(1005, 0), 2u}}}}}}
+    })));
+    EXPECT_EQ(sync.get_scope_record("room:gap")->watermark_seq, 51u);
+
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 0, msg_stream_tx{"room:gap", 52, pack_hlc(1006, 0), 2u,
+            {instruction{instr_insert_object{tid, u_peer2, pack_hlc(1006, 0), 2u,
+                                             {{cid_title, wire_value{std::string("p2")}, pack_hlc(1006, 0), 2u}}}}}}
+    })));
+    EXPECT_EQ(sync.get_scope_record("room:gap")->watermark_seq, 52u);
+
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 0, msg_stream_tx{"room:gap", 53, pack_hlc(1010, 0), 1u, {}}
+    })));
+    EXPECT_EQ(sync.get_scope_record("room:gap")->watermark_seq, 53u);
+
+    // Contiguous ACK(54) when watermark == 53 DOES advance watermark to 54
+    const int64_t tx2 = sync.enqueue_local_tx(
+        "room:gap",
+        {instruction{instr_update_columns{tid, u_local, {{cid_title, wire_value{std::string("mine2")}, pack_hlc(1020, 0), 1u}}}}},
+        true);
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 4, msg_ack{static_cast<uint64_t>(tx2), "room:gap", 54, pack_hlc(1021, 0)}
+    })));
+    EXPECT_EQ(sync.get_scope_record("room:gap")->watermark_seq, 54u);
+}
+
+TEST(SyncV2ConvergenceTests, StreamTxDuringActiveBootstrapIsBufferedAndReplayedAtomically) {
+    database db(":memory:");
+    create_test_tables(db);
+    auto schema = make_test_schema();
+    auto transport = std::make_unique<mock_sync_transport>();
+    mock_sync_transport* mock = transport.get();
+
+    sync_v2_config cfg;
+    cfg.websocket_url = "wss://sync.example.com/sync/v2";
+    cfg.client_id = "boot-race-client";
+    synchronizer_v2 sync(db, schema, cfg, std::move(transport));
+
+    const uint64_t tid = schema.local_table_id("Room");
+    const uint64_t cid_title = schema.local_col_id("Room", "title");
+    const l_uuid u_snap = l_uuid::from_string("82000000-0000-0000-0000-000000000001");
+    const l_uuid u_old = l_uuid::from_string("82000000-0000-0000-0000-000000000002");
+    const l_uuid u_live = l_uuid::from_string("82000000-0000-0000-0000-000000000003");
+
+    size_t stream_cb_count = 0;
+    sync.set_on_stream_tx([&](const std::string&, uint64_t, size_t) { ++stream_cb_count; });
+
+    sync.connect();
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 1, msg_hello_ack{pack_hlc(2000, 0), 1u, kCapIntern, kMaxUncompressedFrameBytes, {}}
+    })));
+
+    // Begin bootstrap at watermark 912
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 0, msg_bootstrap_begin{"room:cold", 912, pack_hlc(2000, 0), 1}
+    })));
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 0, msg_bootstrap_chunk{"room:cold", 0,
+            {instruction{instr_insert_object{tid, u_snap, pack_hlc(2000, 0), 1u,
+                                             {{cid_title, wire_value{std::string("snap")}, pack_hlc(2000, 0), 1u}}}}}}
+    })));
+
+    // Mid-bootstrap: stale STREAM_TX(911) (<= 912) and live STREAM_TX(913) (> 912) arrive!
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 0, msg_stream_tx{"room:cold", 911, pack_hlc(1999, 0), 2u,
+            {instruction{instr_insert_object{tid, u_old, pack_hlc(1999, 0), 2u,
+                                             {{cid_title, wire_value{std::string("pre-snap")}, pack_hlc(1999, 0), 2u}}}}}}
+    })));
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 0, msg_stream_tx{"room:cold", 913, pack_hlc(2005, 0), 2u,
+            {instruction{instr_insert_object{tid, u_live, pack_hlc(2005, 0), 2u,
+                                             {{cid_title, wire_value{std::string("live-during-boot")}, pack_hlc(2005, 0), 2u}}}}}}
+    })));
+
+    // Neither snapshot nor buffered 913 is visible before BOOTSTRAP_END
+    EXPECT_FALSE(read_room(db, u_snap).exists);
+    EXPECT_FALSE(read_room(db, u_live).exists);
+    EXPECT_EQ(stream_cb_count, 0u);
+
+    // BOOTSTRAP_END atomically installs snapshot + replays buffered 913 -> watermark 913!
+    mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+        kFlagIntern, 0, msg_bootstrap_end{"room:cold", 912}
+    })));
+
+    EXPECT_TRUE(read_room(db, u_snap).exists);
+    EXPECT_FALSE(read_room(db, u_old).exists);   // seq 911 <= 912 dropped
+    EXPECT_TRUE(read_room(db, u_live).exists);   // seq 913 replayed cleanly!
+    EXPECT_EQ(read_room(db, u_live).title, "live-during-boot");
+    EXPECT_EQ(sync.get_scope_record("room:cold")->watermark_seq, 913u);
+    EXPECT_EQ(stream_cb_count, 1u);
+}
+
+TEST(SyncV2ConvergenceTests, ScopeExitAfterScopeEnterPreservesMovedRowAndHlcMeta) {
+    database db(":memory:");
+    create_test_tables(db);
+    const auto schema = make_test_schema();
+    const uint64_t tid = schema.local_table_id("Room");
+    const uint64_t cid_title = schema.local_col_id("Room", "title");
+    const l_uuid gid = l_uuid::from_string("83000000-0000-0000-0000-000000000001");
+
+    const hlc_t h_init = pack_hlc(1000, 0);
+    const hlc_t h_stale = pack_hlc(1040, 0);
+    const hlc_t h_move = pack_hlc(1050, 0);
+
+    // Row initially lives in scopeA
+    sync_v2_applier::apply_instruction(
+        db, schema, "scopeA",
+        instruction{instr_insert_object{tid, gid, h_init, 1u,
+                                        {{cid_title, wire_value{std::string("initial")}, h_init, 1u}}}});
+
+    // Client subscribed to both scopeA and scopeB receives ScopeEnter(scopeB, h_move) FIRST,
+    // then ScopeExit(scopeA, h_move) SECOND.
+    sync_v2_applier::apply_instruction(
+        db, schema, "scopeB",
+        instruction{instr_scope_enter{tid, gid, "scopeA", h_move, 1u,
+                                      {{cid_title, wire_value{std::string("moved-to-B")}, h_move, 1u}}, {}}});
+    EXPECT_FALSE(sync_v2_applier::apply_instruction(
+        db, schema, "scopeA",
+        instruction{instr_scope_exit{tid, gid, "scopeB", h_move, 1u}}));
+
+    // Row MUST still exist in scopeB AND its _lattice_hlc_meta MUST be preserved!
+    const auto rows = db.query("SELECT scopeKey, title FROM Room WHERE globalId = ?", {gid.to_string()});
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(rows[0].at("scopeKey")), "scopeB");
+    EXPECT_EQ(std::get<std::string>(rows[0].at("title")), "moved-to-B");
+
+    // Stale UpdateColumns (h_stale < h_move) MUST be rejected because HLC meta survived!
+    EXPECT_FALSE(sync_v2_applier::apply_instruction(
+        db, schema, "scopeB",
+        instruction{instr_update_columns{tid, gid, {{cid_title, wire_value{std::string("stale-overwrite")}, h_stale, 2u}}}}));
+    EXPECT_EQ(read_room(db, gid).title, "moved-to-B");
+}
+
+TEST(SyncV2ConvergenceTests, HandleHelloAckRespectsCallbackUnsubscribeAndDisconnect) {
+    // Sub-case 1: on_state_change(ready) unsubscribes one initial scope -> SUBSCRIBE omits it
+    {
+        database db(":memory:");
+        create_test_tables(db);
+        auto schema = make_test_schema();
+        auto transport = std::make_unique<mock_sync_transport>();
+        mock_sync_transport* mock = transport.get();
+
+        sync_v2_config cfg;
+        cfg.websocket_url = "wss://sync.example.com/sync/v2";
+        cfg.initial_scopes = {"room:drop", "room:keep"};
+        synchronizer_v2 sync(db, schema, cfg, std::move(transport));
+        sync.set_on_state_change([&](sync_v2_state st) {
+            if (st == sync_v2_state::ready) {
+                sync.unsubscribe({"room:drop"});
+            }
+        });
+
+        sync.connect();
+        mock->clear_sent_messages();
+        mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+            kFlagIntern, 1, msg_hello_ack{pack_hlc(3000, 0), 1u, kCapIntern, kMaxUncompressedFrameBytes, {}}
+        })));
+
+        bool saw_subscribe = false;
+        for (const auto& m : mock->get_sent_messages()) {
+            const frame f = decode_frame(m.data);
+            if (f.opcode() == frame_opcode::subscribe) {
+                saw_subscribe = true;
+                const auto& sub = std::get<msg_subscribe>(f.message);
+                ASSERT_EQ(sub.scopes.size(), 1u);
+                EXPECT_EQ(sub.scopes[0].scope_key, "room:keep");
+            }
+        }
+        EXPECT_TRUE(saw_subscribe);
+    }
+
+    // Sub-case 2: on_state_change(ready) disconnects -> ZERO SUBSCRIBE frames sent
+    {
+        database db(":memory:");
+        create_test_tables(db);
+        auto schema = make_test_schema();
+        auto transport = std::make_unique<mock_sync_transport>();
+        mock_sync_transport* mock = transport.get();
+
+        sync_v2_config cfg;
+        cfg.websocket_url = "wss://sync.example.com/sync/v2";
+        cfg.initial_scopes = {"room:keep"};
+        synchronizer_v2 sync(db, schema, cfg, std::move(transport));
+        sync.set_on_state_change([&](sync_v2_state st) {
+            if (st == sync_v2_state::ready) {
+                sync.disconnect();
+            }
+        });
+
+        sync.connect();
+        mock->clear_sent_messages();
+        mock->simulate_message(transport_message::from_binary(encode_frame(frame{
+            kFlagIntern, 1, msg_hello_ack{pack_hlc(3000, 0), 1u, kCapIntern, kMaxUncompressedFrameBytes, {}}
+        })));
+        EXPECT_TRUE(mock->get_sent_messages().empty());
+    }
+}
+
+TEST(SyncV2ConvergenceTests, OutboxV2CoalescerDoesNotReorderAcrossScopeEnter) {
+    database db(":memory:");
+    create_test_tables(db);
+    const auto schema = make_test_schema();
+    const uint64_t tid = schema.local_table_id("Room");
+    const uint64_t cid_title = schema.local_col_id("Room", "title");
+    const l_uuid gid = l_uuid::from_string("84000000-0000-0000-0000-000000000001");
+
+    const hlc_t h1 = pack_hlc(4001, 0);
+    const hlc_t h2 = pack_hlc(4002, 0);
+    const hlc_t h3 = pack_hlc(4003, 0);
+
+    outbox_v2::enqueue(db, "room:move", h2, {
+        instruction{instr_update_columns{tid, gid, {{cid_title, wire_value{std::string("v1")}, h1, 1u}}}},
+        instruction{instr_scope_enter{tid, gid, "priv", h2, 1u,
+                                      {{cid_title, wire_value{std::string("v2")}, h2, 1u}}, {}}},
+    });
+    outbox_v2::enqueue(db, "room:move", h3, {
+        instruction{instr_update_columns{tid, gid, {{cid_title, wire_value{std::string("v3")}, h3, 1u}}}},
+    });
+
+    const auto rows = outbox_v2::read_all(db, "room:move");
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(rows[0].instructions.size(), 2u);
+    // Index 0 (pre-ScopeEnter UpdateColumns) must stay "v1"; Index 1 (ScopeEnter) receives "v3"!
+    const auto& pre_upd = std::get<instr_update_columns>(rows[0].instructions[0].payload);
+    EXPECT_EQ(std::get<std::string>(pre_upd.columns[0].value.storage), "v1");
+    const auto& enter = std::get<instr_scope_enter>(rows[0].instructions[1].payload);
+    ASSERT_EQ(enter.columns.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(enter.columns[0].value.storage), "v3");
+}
+
 }  // namespace

@@ -765,16 +765,19 @@ private:
         uint64_t token = 0;
         std::function<void(const wire_v2::msg_ephemeral_delta&)> deliver;
     };
+    struct sync_v2_callback_hub {
+        mutable std::mutex mutex;
+        std::vector<sync_v2_ephemeral_observer_entry> ephemeral_observers;
+        std::function<void(::lattice::sync_v2_state)> on_state_change;
+        std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> on_scope_state;
+        std::function<void(const std::string&)> on_error;
+    };
     mutable std::mutex sync_v2_mutex_;
     std::shared_ptr<synchronizer_v2> sync_v2_;
-    std::vector<sync_v2_ephemeral_observer_entry> sync_v2_ephemeral_observers_;
+    std::shared_ptr<sync_v2_callback_hub> sync_v2_callbacks_ = std::make_shared<sync_v2_callback_hub>();
     std::atomic<uint64_t> next_sync_v2_ephemeral_token_{1};
-    std::function<void(::lattice::sync_v2_state)> sync_v2_on_state_change_;
-    std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> sync_v2_on_scope_state_;
-    std::function<void(const std::string&)> sync_v2_on_error_;
 
     std::shared_ptr<synchronizer_v2> snapshot_sync_v2() const;
-    schema_intern_map build_sync_v2_schema_map();
     void teardown_sync_v2_and_scoped_observers() noexcept;
 
     void ensure_swift_tables(const SchemaVector& schemas);
@@ -874,6 +877,7 @@ public:
     void remove_scoped_table_observer(uint64_t token);
 
     // Sync v2 lifecycle & scope management (shared owner for Swift SDK and LatticeCAPI)
+    schema_intern_map build_sync_v2_schema_map();
     bool enable_sync_v2(const swift_sync_v2_config& cfg);
     void disable_sync_v2();
     int32_t sync_v2_state() const;
@@ -2719,16 +2723,19 @@ public:
             if (!where_conditions.empty()) {
                 for (size_t si = 0; si < vec_schemas.size(); ++si) {
                     if (si > 0) sql << " UNION ALL ";
-                    sql << "SELECT m.globalId AS gid, "
+                    // Evaluate `where_conditions` inside a subquery over `m` BEFORE
+                    // joining `vec_table v` so unqualified model columns like
+                    // `embedding` or `rowid` never collide with vec0's own columns.
+                    sql << "SELECT f.gid, "
                         << distance_func << "(v.embedding, " << query_blob << ") AS distance"
-                        << " FROM " << vec_schemas[si] << "." << vec_table << " v"
-                        << " JOIN " << vec_schemas[si] << "." << table_name
-                        << " m ON m.globalId = v.global_id"
-                        << " WHERE ";
+                        << " FROM (SELECT m.globalId AS gid FROM "
+                        << vec_schemas[si] << "." << table_name << " m WHERE ";
                     for (size_t wi = 0; wi < where_conditions.size(); ++wi) {
                         if (wi > 0) sql << " AND ";
                         sql << where_conditions[wi];
                     }
+                    sql << ") f JOIN " << vec_schemas[si] << "." << vec_table
+                        << " v ON v.global_id = f.gid";
                 }
                 sql << ") GROUP BY gid ORDER BY distance ASC LIMIT " << vc.k << "), ";
             } else {

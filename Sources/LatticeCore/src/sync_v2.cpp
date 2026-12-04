@@ -2230,7 +2230,22 @@ void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
         }
 
         transaction txn(db_);
+        int64_t audit_before = 0;
+        const bool mark_remote_audit = (owner_db_ != nullptr) && db_.table_exists("AuditLog");
+        if (mark_remote_audit) {
+            auto max_rows = db_.query("SELECT COALESCE(MAX(id), 0) AS max_id FROM AuditLog");
+            if (!max_rows.empty()) {
+                if (const auto* v = std::get_if<int64_t>(&max_rows[0].at("max_id"))) {
+                    audit_before = *v;
+                }
+            }
+        }
         applied_count = sync_v2_applier::apply_batch(db_, schema_, msg.scope_key, msg.instructions, true);
+        if (mark_remote_audit) {
+            db_.execute(
+                "UPDATE AuditLog SET isFromRemote = 1, isSynchronized = 1 WHERE id > ?",
+                {audit_before});
+        }
 
         scope_record rec = read_scope_record(db_, msg.scope_key)
             .value_or(scope_record{msg.scope_key, 0, scope_state::active, 0.0, false});

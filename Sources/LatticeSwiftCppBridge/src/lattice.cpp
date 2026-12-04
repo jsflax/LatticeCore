@@ -435,10 +435,23 @@ void swift_lattice::persist_union_values(swift_dynamic_object& unmanaged_obj,
         if (udesc_it == union_schemas_.end()) continue;
         const auto& udesc = udesc_it->second;
 
-        // Persist any unmanaged linked objects and fill in their globalIds
+        // Resolve parent's scopeKey FIRST so both unmanaged linked objects inside
+        // the union payload and the owned union row belong to the parent's scope.
+        std::string parent_scope = kDefaultScopeKey;
+        try {
+            auto srows = db().query("SELECT scopeKey FROM " + table_name + " WHERE id = ? LIMIT 1", {parent_id});
+            if (!srows.empty()) {
+                auto sit = srows[0].find("scopeKey");
+                if (sit != srows[0].end() && std::holds_alternative<std::string>(sit->second)) {
+                    parent_scope = std::get<std::string>(sit->second);
+                }
+            }
+        } catch (...) {}
+
+        // Persist any unmanaged linked objects in parent_scope and fill in their globalIds
         for (const auto& [field_key, link_obj] : uval_ptr->link_refs()) {
             if (link_obj && !link_obj->lattice) {
-                add(*link_obj);
+                add_in_scope(*link_obj, parent_scope);
             }
             // Now the linked object is managed — grab its globalId
             if (link_obj && link_obj->lattice) {
@@ -476,18 +489,6 @@ void swift_lattice::persist_union_values(swift_dynamic_object& unmanaged_obj,
                 }
             }
         }
-
-        // Resolve parent's scopeKey so the owned union row belongs to the same scope
-        std::string parent_scope = kDefaultScopeKey;
-        try {
-            auto srows = db().query("SELECT scopeKey FROM " + table_name + " WHERE id = ? LIMIT 1", {parent_id});
-            if (!srows.empty()) {
-                auto sit = srows[0].find("scopeKey");
-                if (sit != srows[0].end() && std::holds_alternative<std::string>(sit->second)) {
-                    parent_scope = std::get<std::string>(sit->second);
-                }
-            }
-        } catch (...) {}
 
         // Build INSERT — only read values for the ACTIVE case, NULL for all others
         std::string cols = "globalId, scopeKey, \"case\"";
@@ -2130,6 +2131,20 @@ SWIFT_NAME(createDynamic(config:error:)) {
 
 namespace lattice {
 
+namespace {
+
+void clear_and_disconnect_sync_v2(std::shared_ptr<synchronizer_v2>& sync) noexcept {
+    if (!sync) return;
+    try { sync->set_on_ephemeral_delta(nullptr); } catch (...) {}
+    try { sync->set_on_state_change(nullptr); } catch (...) {}
+    try { sync->set_on_scope_state(nullptr); } catch (...) {}
+    try { sync->set_on_error(nullptr); } catch (...) {}
+    try { sync->disconnect(); } catch (...) {}
+    sync.reset();
+}
+
+}  // namespace
+
 swift_lattice::~swift_lattice() {
     teardown_sync_v2_and_scoped_observers();
 }
@@ -2143,23 +2158,26 @@ void swift_lattice::teardown_sync_v2_and_scoped_observers() noexcept {
     retired_scoped.clear();
 
     std::shared_ptr<synchronizer_v2> old_sync;
-    std::vector<sync_v2_ephemeral_observer_entry> retired_ephemeral;
-    std::function<void(::lattice::sync_v2_state)> retired_state_cb;
-    std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> retired_scope_cb;
-    std::function<void(const std::string&)> retired_err_cb;
     {
         std::lock_guard<std::mutex> lock(sync_v2_mutex_);
         old_sync = std::move(sync_v2_);
-        retired_ephemeral.swap(sync_v2_ephemeral_observers_);
-        retired_state_cb = std::move(sync_v2_on_state_change_);
-        retired_scope_cb = std::move(sync_v2_on_scope_state_);
-        retired_err_cb = std::move(sync_v2_on_error_);
     }
-    if (old_sync) {
-        try { old_sync->disconnect(); } catch (...) {}
-        old_sync.reset();
+    clear_and_disconnect_sync_v2(old_sync);
+
+    if (sync_v2_callbacks_) {
+        std::vector<sync_v2_ephemeral_observer_entry> retired_ephemeral;
+        std::function<void(::lattice::sync_v2_state)> retired_state_cb;
+        std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> retired_scope_cb;
+        std::function<void(const std::string&)> retired_err_cb;
+        {
+            std::lock_guard<std::mutex> lock(sync_v2_callbacks_->mutex);
+            retired_ephemeral.swap(sync_v2_callbacks_->ephemeral_observers);
+            retired_state_cb = std::move(sync_v2_callbacks_->on_state_change);
+            retired_scope_cb = std::move(sync_v2_callbacks_->on_scope_state);
+            retired_err_cb = std::move(sync_v2_callbacks_->on_error);
+        }
+        retired_ephemeral.clear();
     }
-    retired_ephemeral.clear();
 }
 
 std::shared_ptr<synchronizer_v2> swift_lattice::snapshot_sync_v2() const {
@@ -2169,68 +2187,103 @@ std::shared_ptr<synchronizer_v2> swift_lattice::snapshot_sync_v2() const {
 
 schema_intern_map swift_lattice::build_sync_v2_schema_map() {
     schema_intern_map map;
-    for (const auto& table_name : dynamic_table_names()) {
+    auto table_names = dynamic_table_names();
+    std::sort(table_names.begin(), table_names.end());
+
+    for (const auto& table_name : table_names) {
         sync_v2_table_schema tbl;
         tbl.name = table_name;
         tbl.kind = wire_v2::table_kind::model;
-        for (const auto& prop : dynamic_properties_for(table_name)) {
-            if (prop.kind == property_kind::primitive ||
-                prop.kind == property_kind::link ||
-                prop.kind == property_kind::union_type) {
+
+        auto props = dynamic_properties_for(table_name);
+        std::sort(props.begin(), props.end(), [](const property_descriptor& a, const property_descriptor& b) {
+            return a.name < b.name;
+        });
+
+        for (const auto& prop : props) {
+            auto resolve_link_table = [&](const std::string& canonical) -> std::string {
+                if (!prop.link_table.empty() && prop.link_table[0] == '_') {
+                    return prop.link_table;
+                }
+                return canonical;
+            };
+
+            if (prop.kind == property_kind::primitive || prop.kind == property_kind::union_type) {
                 sync_v2_column_schema col;
                 col.name = prop.column_name.empty() ? prop.name : prop.column_name;
-                col.type = prop.type;
-                col.nullable = prop.nullable;
+                col.type = (prop.kind == property_kind::union_type) ? column_type::text : prop.type;
+                col.nullable = (prop.kind == property_kind::union_type) ? true : prop.nullable;
                 col.is_vector = prop.is_vector;
                 col.is_geo_bounds = prop.is_geo_bounds;
                 tbl.columns.push_back(std::move(col));
             }
-            if ((prop.kind == property_kind::list ||
-                 prop.kind == property_kind::virtual_list) &&
-                !prop.link_table.empty()) {
+
+            if (prop.kind == property_kind::link && !prop.target_table.empty()) {
                 sync_v2_table_schema lt;
-                lt.name = prop.link_table;
+                lt.name = resolve_link_table("_" + table_name + "_" + prop.target_table + "_" + prop.name);
+                lt.kind = wire_v2::table_kind::link_to_one;
+                lt.lhs_table = table_name;
+                lt.rhs_table = prop.target_table;
+                lt.is_virtual = false;
+                map.register_table(std::move(lt));
+            } else if (prop.kind == property_kind::list && !prop.is_geo_bounds && !prop.target_table.empty()) {
+                sync_v2_table_schema lt;
+                lt.name = resolve_link_table("_" + table_name + "_" + prop.target_table + "_" + prop.name);
                 lt.kind = wire_v2::table_kind::link_list;
                 lt.lhs_table = table_name;
                 lt.rhs_table = prop.target_table;
-                lt.is_virtual = (prop.kind == property_kind::virtual_list);
+                lt.is_virtual = false;
                 map.register_table(std::move(lt));
-            }
-            if (prop.kind == property_kind::virtual_link && !prop.link_table.empty()) {
+            } else if (prop.kind == property_kind::virtual_link) {
                 sync_v2_table_schema lt;
-                lt.name = prop.link_table;
+                lt.name = resolve_link_table("_" + table_name + "_" + prop.name);
                 lt.kind = wire_v2::table_kind::link_to_one;
                 lt.lhs_table = table_name;
                 lt.rhs_table = prop.target_table;
                 lt.is_virtual = true;
                 map.register_table(std::move(lt));
+            } else if (prop.kind == property_kind::virtual_list) {
+                sync_v2_table_schema lt;
+                lt.name = resolve_link_table("_" + table_name + "_" + prop.name);
+                lt.kind = wire_v2::table_kind::link_list;
+                lt.lhs_table = table_name;
+                lt.rhs_table = prop.target_table;
+                lt.is_virtual = true;
+                map.register_table(std::move(lt));
+            } else if (prop.kind == property_kind::list && prop.is_geo_bounds) {
+                sync_v2_table_schema gt;
+                gt.name = "_" + table_name + "_" + prop.name;
+                gt.kind = wire_v2::table_kind::geo_list;
+                gt.lhs_table = table_name;
+                map.register_table(std::move(gt));
             }
+
             if (prop.kind == property_kind::union_type &&
                 !prop.union_desc.union_table_name.empty()) {
                 sync_v2_table_schema ut;
                 ut.name = prop.union_desc.union_table_name;
                 ut.kind = wire_v2::table_kind::union_table;
+                ut.lhs_table = table_name;
                 for (const auto& c : prop.union_desc.cases) {
-                    for (const auto& v : c.values) {
+                    if (c.values.empty()) continue;
+                    if (c.values.size() == 1 && c.values[0].param_name.empty()) {
                         sync_v2_column_schema uc;
-                        uc.name = (c.values.size() == 1 && v.param_name.empty())
-                            ? c.case_name
-                            : (c.case_name + "__" + v.param_name);
-                        uc.type = v.type;
+                        uc.name = c.case_name;
+                        uc.type = c.values[0].type;
                         ut.columns.push_back(std::move(uc));
+                    } else {
+                        for (size_t vi = 0; vi < c.values.size(); ++vi) {
+                            const auto& v = c.values[vi];
+                            const std::string key = v.param_name.empty()
+                                ? ("_" + std::to_string(vi)) : v.param_name;
+                            sync_v2_column_schema uc;
+                            uc.name = c.case_name + "__" + key;
+                            uc.type = v.type;
+                            ut.columns.push_back(std::move(uc));
+                        }
                     }
                 }
                 map.register_table(std::move(ut));
-            }
-            if (prop.is_geo_bounds) {
-                const std::string geo_list_tbl = "_" + table_name + "_" + prop.name;
-                if (db().table_exists(geo_list_tbl)) {
-                    sync_v2_table_schema gt;
-                    gt.name = geo_list_tbl;
-                    gt.kind = wire_v2::table_kind::geo_list;
-                    gt.lhs_table = table_name;
-                    map.register_table(std::move(gt));
-                }
             }
         }
         map.register_table(std::move(tbl));
@@ -2310,7 +2363,7 @@ bool swift_lattice::enable_sync_v2(const swift_sync_v2_config& cfg) {
     if (!factory) {
         throw std::invalid_argument("no network factory registered for sync v2");
     }
-    auto transport = factory->create_sync_transport();
+    auto transport = factory->create_sync_transport(get_scheduler());
     if (!transport) {
         throw std::runtime_error("network factory returned null sync transport");
     }
@@ -2341,40 +2394,49 @@ bool swift_lattice::enable_sync_v2(const swift_sync_v2_config& cfg) {
     auto sync = std::make_shared<synchronizer_v2>(
         *this, std::move(schema_map), std::move(native_cfg), std::move(transport));
 
-    sync->set_on_ephemeral_delta([this](const wire_v2::msg_ephemeral_delta& delta) {
+    std::weak_ptr<sync_v2_callback_hub> weak_hub = sync_v2_callbacks_;
+    sync->set_on_ephemeral_delta([weak_hub](const wire_v2::msg_ephemeral_delta& delta) {
+        auto hub = weak_hub.lock();
+        if (!hub) return;
         std::vector<sync_v2_ephemeral_observer_entry> snapshot;
         {
-            std::lock_guard<std::mutex> lock(sync_v2_mutex_);
-            snapshot = sync_v2_ephemeral_observers_;
+            std::lock_guard<std::mutex> lock(hub->mutex);
+            snapshot = hub->ephemeral_observers;
         }
         for (const auto& obs : snapshot) {
             if (obs.deliver) obs.deliver(delta);
         }
     });
-    sync->set_on_state_change([this](::lattice::sync_v2_state st) {
+    sync->set_on_state_change([weak_hub](::lattice::sync_v2_state st) {
+        auto hub = weak_hub.lock();
+        if (!hub) return;
         std::function<void(::lattice::sync_v2_state)> cb;
         {
-            std::lock_guard<std::mutex> lock(sync_v2_mutex_);
-            cb = sync_v2_on_state_change_;
+            std::lock_guard<std::mutex> lock(hub->mutex);
+            cb = hub->on_state_change;
         }
         if (cb) cb(st);
     });
-    sync->set_on_scope_state([this](const std::string& scope_key,
-                                    wire_v2::sub_status st,
-                                    uint64_t watermark_seq,
-                                    const std::string& err) {
+    sync->set_on_scope_state([weak_hub](const std::string& scope_key,
+                                        wire_v2::sub_status st,
+                                        uint64_t watermark_seq,
+                                        const std::string& err) {
+        auto hub = weak_hub.lock();
+        if (!hub) return;
         std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> cb;
         {
-            std::lock_guard<std::mutex> lock(sync_v2_mutex_);
-            cb = sync_v2_on_scope_state_;
+            std::lock_guard<std::mutex> lock(hub->mutex);
+            cb = hub->on_scope_state;
         }
         if (cb) cb(scope_key, st, watermark_seq, err);
     });
-    sync->set_on_error([this](const std::string& err) {
+    sync->set_on_error([weak_hub](const std::string& err) {
+        auto hub = weak_hub.lock();
+        if (!hub) return;
         std::function<void(const std::string&)> cb;
         {
-            std::lock_guard<std::mutex> lock(sync_v2_mutex_);
-            cb = sync_v2_on_error_;
+            std::lock_guard<std::mutex> lock(hub->mutex);
+            cb = hub->on_error;
         }
         if (cb) cb(err);
     });
@@ -2385,9 +2447,7 @@ bool swift_lattice::enable_sync_v2(const swift_sync_v2_config& cfg) {
         old_sync = std::move(sync_v2_);
         sync_v2_ = sync;
     }
-    if (old_sync) {
-        old_sync->disconnect();
-    }
+    clear_and_disconnect_sync_v2(old_sync);
 
     sync->connect();
     return true;
@@ -2399,9 +2459,7 @@ void swift_lattice::disable_sync_v2() {
         std::lock_guard<std::mutex> lock(sync_v2_mutex_);
         old_sync = std::move(sync_v2_);
     }
-    if (old_sync) {
-        old_sync->disconnect();
-    }
+    clear_and_disconnect_sync_v2(old_sync);
 }
 
 int32_t swift_lattice::sync_v2_state() const {
@@ -2486,10 +2544,10 @@ bool swift_lattice::sync_v2_send_ephemeral(const std::string& scope_key,
 
 uint64_t swift_lattice::sync_v2_add_ephemeral_observer_fn(
     std::function<void(const wire_v2::msg_ephemeral_delta&)> fn) {
-    if (!fn) return 0;
+    if (!fn || !sync_v2_callbacks_) return 0;
     const uint64_t token = next_sync_v2_ephemeral_token_.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(sync_v2_mutex_);
-    sync_v2_ephemeral_observers_.push_back({token, std::move(fn)});
+    std::lock_guard<std::mutex> lock(sync_v2_callbacks_->mutex);
+    sync_v2_callbacks_->ephemeral_observers.push_back({token, std::move(fn)});
     return token;
 }
 
@@ -2521,15 +2579,15 @@ uint64_t swift_lattice::sync_v2_add_ephemeral_observer(
 }
 
 void swift_lattice::sync_v2_remove_ephemeral_observer(uint64_t token) {
-    if (token == 0) return;
+    if (token == 0 || !sync_v2_callbacks_) return;
     sync_v2_ephemeral_observer_entry removed{};
     {
-        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
-        for (auto it = sync_v2_ephemeral_observers_.begin();
-             it != sync_v2_ephemeral_observers_.end(); ++it) {
+        std::lock_guard<std::mutex> lock(sync_v2_callbacks_->mutex);
+        auto& observers = sync_v2_callbacks_->ephemeral_observers;
+        for (auto it = observers.begin(); it != observers.end(); ++it) {
             if (it->token == token) {
                 removed = std::move(*it);
-                sync_v2_ephemeral_observers_.erase(it);
+                observers.erase(it);
                 break;
             }
         }
@@ -2608,11 +2666,12 @@ void swift_lattice::sync_v2_set_on_state_change(void* context,
     } else if (context && destroy) {
         destroy(context);
     }
+    if (!sync_v2_callbacks_) return;
     std::function<void(::lattice::sync_v2_state)> retired;
     {
-        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
-        retired = std::move(sync_v2_on_state_change_);
-        sync_v2_on_state_change_ = std::move(next);
+        std::lock_guard<std::mutex> lock(sync_v2_callbacks_->mutex);
+        retired = std::move(sync_v2_callbacks_->on_state_change);
+        sync_v2_callbacks_->on_state_change = std::move(next);
     }
 }
 
@@ -2638,11 +2697,12 @@ void swift_lattice::sync_v2_set_on_scope_state(
     } else if (context && destroy) {
         destroy(context);
     }
+    if (!sync_v2_callbacks_) return;
     std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> retired;
     {
-        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
-        retired = std::move(sync_v2_on_scope_state_);
-        sync_v2_on_scope_state_ = std::move(next);
+        std::lock_guard<std::mutex> lock(sync_v2_callbacks_->mutex);
+        retired = std::move(sync_v2_callbacks_->on_scope_state);
+        sync_v2_callbacks_->on_scope_state = std::move(next);
     }
 }
 
@@ -2659,11 +2719,12 @@ void swift_lattice::sync_v2_set_on_error(void* context,
     } else if (context && destroy) {
         destroy(context);
     }
+    if (!sync_v2_callbacks_) return;
     std::function<void(const std::string&)> retired;
     {
-        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
-        retired = std::move(sync_v2_on_error_);
-        sync_v2_on_error_ = std::move(next);
+        std::lock_guard<std::mutex> lock(sync_v2_callbacks_->mutex);
+        retired = std::move(sync_v2_callbacks_->on_error);
+        sync_v2_callbacks_->on_error = std::move(next);
     }
 }
 

@@ -137,7 +137,16 @@ public:
         return t;
     }
 
+    std::unique_ptr<lattice::sync_transport> create_sync_transport(
+        std::shared_ptr<lattice::scheduler> sched) override {
+        scheduler_overload_called = true;
+        last_scheduler = std::move(sched);
+        return create_sync_transport();
+    }
+
     MockSyncV2Transport* last_transport = nullptr;
+    bool scheduler_overload_called = false;
+    std::shared_ptr<lattice::scheduler> last_scheduler;
 
 private:
     std::shared_ptr<lattice::network_factory> prev_;
@@ -383,6 +392,13 @@ TEST(SyncV2Integration, BootstrapCompactHeaderRingWakeStreamTxAndFullEvict) {
     EXPECT_EQ(owner_db.scoped("scope:alpha").fts5_query("IntSyncNote", "body", "streamed_live_token").size(), 1u);
     EXPECT_EQ(scalar_int(owner_db.db(), "SELECT COUNT(*) FROM AuditLog WHERE changedFields != '{}'"), 0);
     EXPECT_LE(scalar_int(owner_db.db(), "SELECT COUNT(*) FROM AuditLog"), 64);
+    // Audit #4 regression: remote STREAM_TX AuditLog rows MUST carry isFromRemote=1, isSynchronized=1
+    EXPECT_GT(scalar_int(owner_db.db(), "SELECT COUNT(*) FROM AuditLog WHERE id > ?", {audit_after_bootstrap}), 0);
+    EXPECT_EQ(scalar_int(owner_db.db(),
+                         "SELECT COUNT(*) FROM AuditLog WHERE id > ? AND (isFromRemote != 1 OR isSynchronized != 1)",
+                         {audit_after_bootstrap}),
+              0)
+        << "Remote STREAM_TX AuditLog rows must be stamped isFromRemote=1, isSynchronized=1";
 
     peer_db.handle_cross_process_notification();
     EXPECT_EQ(peer_alpha_fires.load(), 1) << "STREAM_TX on scope:alpha must wake peer scope:alpha";
@@ -594,14 +610,19 @@ TEST(SyncV2Integration, BridgeScopedApisLocalHistoryCacheAndExactFilteredVec0Knn
 
     // 5. Filtered combined_nearest_query with k=2 on scope:target must return BOTH target rows
     //    even though scope:noise holds 20 strictly closer vectors!
+    //    Also tests Audit #2 regression: unqualified `embedding` and `rowid` in where_clause
+    //    must NOT fail with SQLite "ambiguous column name: embedding/rowid".
     lattice::VectorConstraintVector vecs = {
         lattice::vector_constraint("embedding", pack_floats({1.0f, 0.0f, 0.0f, 0.0f}), /*k=*/2, /*metric=*/0)
     };
     auto knn = ref_ring->combined_nearest_query(
         "BridgeScopedDoc", {}, vecs, {}, {},
-        std::string("scopeKey = 'scope:target'"),
+        std::string("scopeKey = 'scope:target' AND embedding IS NOT NULL AND rowid > 0"),
         lattice::sort_descriptor(lattice::sort_descriptor::Type::vector_distance, "embedding", true),
         /*limit=*/10);
+    EXPECT_FALSE(ref_ring->last_query_error().has_value())
+        << "Filtered vec0 CTE must not throw SQL ambiguity error: "
+        << ref_ring->last_query_error().value_or("");
     ASSERT_EQ(knn.size(), 2u) << "Filtered vec0 CTE must not starve scoped rows behind other scopes";
     std::set<std::string> found_labels;
     for (const auto& r : knn) found_labels.insert(r.object.get_string("label"));
@@ -685,6 +706,8 @@ TEST(SyncV2Integration, BridgeSyncV2LifecycleCallbacksAndEphemeral) {
     v2cfg.auth_token = "tok-initial";
     v2cfg.client_id = "swift-bridge-client";
     ASSERT_TRUE(ref->enable_sync_v2(v2cfg));
+    EXPECT_TRUE(factory->scheduler_overload_called)
+        << "enable_sync_v2 must invoke scheduler-aware create_sync_transport(get_scheduler())";
     ASSERT_NE(factory->last_transport, nullptr);
     ASSERT_GE(factory->last_transport->sent_frames.size(), 1u);
     EXPECT_EQ(factory->last_transport->decode_sent(0).opcode(), lattice::wire_v2::frame_opcode::hello);
@@ -744,10 +767,202 @@ TEST(SyncV2Integration, BridgeSyncV2LifecycleCallbacksAndEphemeral) {
               lattice::wire_v2::frame_opcode::auth_refresh);
 
     // Clean teardown invokes all 4 destroy callbacks (3 handlers + 1 ephemeral observer)
+    // and clears callbacks before disconnect so no stale callback can UAF after disable/delete.
+    const size_t states_before_disable = cb_state.states.size();
     ref->disable_sync_v2();
     EXPECT_FALSE(ref->is_sync_v2_connected());
+    EXPECT_EQ(cb_state.states.size(), states_before_disable)
+        << "disable_sync_v2 must clear callbacks before disconnect";
     ref->close();
     EXPECT_EQ(cb_state.destroys.load(), 4);
+    delete ref;
+}
+
+TEST(SyncV2Integration, BridgeSyncV2SchemaMapAndUnionLinkScopePropagation) {
+    TempDir tmp("sync_v2_schema_and_union_scope");
+
+    // Build Swift-style schemas matching Lattice/Sources/Lattice/Model.swift:
+    // prop.link_table = Self.entityName (parent model name, NOT `_...` junction name),
+    // to-one link, typed list, virtual_link, virtual_list, single geo_bounds, geo_list,
+    // and union with single unnamed, multi-value unnamed, and link-bearing cases.
+    lattice::SwiftSchema child_props;
+    {
+        lattice::property_descriptor name;
+        name.name = "name";
+        name.column_name = "name";
+        name.type = lattice::column_type::text;
+        name.kind = lattice::property_kind::primitive;
+        child_props["name"] = name;
+    }
+
+    lattice::union_descriptor udesc;
+    udesc.union_table_name = "_SwiftTestUnion";
+    udesc.cases = {
+        {"note", {{"", lattice::column_type::text, false, ""}}},
+        {"pair", {
+            {"", lattice::column_type::text, false, ""},
+            {"", lattice::column_type::integer, false, ""},
+        }},
+        {"ref", {{"target", lattice::column_type::text, true, "SwiftUnionTarget"}}},
+    };
+
+    lattice::SwiftSchema parent_props;
+    {
+        lattice::property_descriptor title;
+        title.name = "title";
+        title.column_name = "title";
+        title.type = lattice::column_type::text;
+        title.kind = lattice::property_kind::primitive;
+        parent_props["title"] = title;
+
+        lattice::property_descriptor fav;
+        fav.name = "favorite";
+        fav.column_name = "favorite";
+        fav.kind = lattice::property_kind::link;
+        fav.target_table = "SwiftUnionTarget";
+        fav.link_table = "SwiftUnionOwner";  // Swift Model.swift style!
+        parent_props["favorite"] = fav;
+
+        lattice::property_descriptor kids;
+        kids.name = "children";
+        kids.column_name = "children";
+        kids.kind = lattice::property_kind::list;
+        kids.target_table = "SwiftUnionTarget";
+        kids.link_table = "SwiftUnionOwner";  // Swift Model.swift style!
+        parent_props["children"] = kids;
+
+        lattice::property_descriptor vlink;
+        vlink.name = "vlink";
+        vlink.column_name = "vlink";
+        vlink.kind = lattice::property_kind::virtual_link;
+        vlink.link_table = "SwiftUnionOwner";
+        parent_props["vlink"] = vlink;
+
+        lattice::property_descriptor vlist;
+        vlist.name = "vlist";
+        vlist.column_name = "vlist";
+        vlist.kind = lattice::property_kind::virtual_list;
+        vlist.link_table = "SwiftUnionOwner";
+        parent_props["vlist"] = vlist;
+
+        lattice::property_descriptor single_geo;
+        single_geo.name = "singleArea";
+        single_geo.column_name = "singleArea";
+        single_geo.type = lattice::column_type::real;
+        single_geo.kind = lattice::property_kind::primitive;
+        single_geo.is_geo_bounds = true;
+        parent_props["singleArea"] = single_geo;
+
+        lattice::property_descriptor zones;
+        zones.name = "zones";
+        zones.column_name = "zones";
+        zones.type = lattice::column_type::real;
+        zones.kind = lattice::property_kind::list;
+        zones.is_geo_bounds = true;
+        parent_props["zones"] = zones;
+
+        lattice::property_descriptor payload;
+        payload.name = "payload";
+        payload.column_name = "payload";
+        payload.type = lattice::column_type::text;
+        payload.kind = lattice::property_kind::union_type;
+        payload.is_union = true;
+        payload.union_desc = udesc;
+        parent_props["payload"] = payload;
+    }
+
+    lattice::SchemaVector schemas = {
+        lattice::swift_schema_entry("SwiftUnionTarget", child_props),
+        lattice::swift_schema_entry("SwiftUnionOwner", parent_props),
+    };
+    lattice::swift_configuration cfg(tmp.file("schema_union.sqlite"));
+    auto* ref = lattice::swift_lattice_ref::create(cfg, schemas);
+    ASSERT_NE(ref, nullptr);
+
+    // Audit #1 assertions: canonical link/virtual/geo-list/union schema map
+    const auto smap = ref->get()->build_sync_v2_schema_map();
+
+    const auto* owner_tbl = smap.table_by_name("SwiftUnionOwner");
+    ASSERT_NE(owner_tbl, nullptr);
+    EXPECT_EQ(owner_tbl->kind, lattice::wire_v2::table_kind::model);
+    for (const auto& c : owner_tbl->columns) {
+        EXPECT_NE(c.name, "favorite") << "To-one link must NOT appear as a model table column";
+    }
+
+    const auto* fav_tbl = smap.table_by_name("_SwiftUnionOwner_SwiftUnionTarget_favorite");
+    ASSERT_NE(fav_tbl, nullptr);
+    EXPECT_EQ(fav_tbl->kind, lattice::wire_v2::table_kind::link_to_one);
+    EXPECT_FALSE(fav_tbl->is_virtual);
+
+    const auto* kids_tbl = smap.table_by_name("_SwiftUnionOwner_SwiftUnionTarget_children");
+    ASSERT_NE(kids_tbl, nullptr);
+    EXPECT_EQ(kids_tbl->kind, lattice::wire_v2::table_kind::link_list);
+    EXPECT_FALSE(kids_tbl->is_virtual);
+
+    const auto* vlink_tbl = smap.table_by_name("_SwiftUnionOwner_vlink");
+    ASSERT_NE(vlink_tbl, nullptr);
+    EXPECT_EQ(vlink_tbl->kind, lattice::wire_v2::table_kind::link_to_one);
+    EXPECT_TRUE(vlink_tbl->is_virtual);
+
+    const auto* vlist_tbl = smap.table_by_name("_SwiftUnionOwner_vlist");
+    ASSERT_NE(vlist_tbl, nullptr);
+    EXPECT_EQ(vlist_tbl->kind, lattice::wire_v2::table_kind::link_list);
+    EXPECT_TRUE(vlist_tbl->is_virtual);
+
+    EXPECT_EQ(smap.table_by_name("_SwiftUnionOwner_singleArea"), nullptr)
+        << "Single geo_bounds primitive must not register a geo_list table";
+    const auto* zones_tbl = smap.table_by_name("_SwiftUnionOwner_zones");
+    ASSERT_NE(zones_tbl, nullptr);
+    EXPECT_EQ(zones_tbl->kind, lattice::wire_v2::table_kind::geo_list);
+
+    const auto* union_tbl = smap.table_by_name("_SwiftTestUnion");
+    ASSERT_NE(union_tbl, nullptr);
+    EXPECT_EQ(union_tbl->kind, lattice::wire_v2::table_kind::union_table);
+    std::set<std::string> union_cols;
+    for (const auto& c : union_tbl->columns) union_cols.insert(c.name);
+    EXPECT_TRUE(union_cols.count("note"));
+    EXPECT_TRUE(union_cols.count("pair___0"));
+    EXPECT_TRUE(union_cols.count("pair___1"));
+    EXPECT_TRUE(union_cols.count("ref__target"));
+    EXPECT_FALSE(union_cols.count("pair__"));
+
+    // Audit #5 assertions: unmanaged linked object inside a union inherits parent's scopeKey!
+    lattice::swift_dynamic_object leaf_sdo;
+    leaf_sdo.table_name = "SwiftUnionTarget";
+    leaf_sdo.properties = child_props;
+    leaf_sdo.values["name"] = std::string("UnionLeaf");
+    auto leaf_dobj = std::make_shared<lattice::dynamic_object>(leaf_sdo);
+    auto* leaf_ref = lattice::dynamic_object_ref::wrap(leaf_dobj);
+
+    lattice::union_value uval;
+    uval.case_name = "ref";
+    uval.set_link_ref("target", *leaf_ref);
+
+    lattice::swift_dynamic_object owner_sdo;
+    owner_sdo.table_name = "SwiftUnionOwner";
+    owner_sdo.properties = parent_props;
+    owner_sdo.values["title"] = std::string("OwnerInRoom");
+    owner_sdo.union_values["payload"] = std::make_shared<lattice::union_value>(uval);
+    auto owner_dobj = std::make_shared<lattice::dynamic_object>(owner_sdo);
+    auto* owner_ref = lattice::dynamic_object_ref::wrap(owner_dobj);
+
+    lattice::cxx_error err;
+    ref->add_in_scope(*owner_ref, "scope:union-room", err);
+    EXPECT_TRUE(err.msg.empty()) << err.msg;
+
+    EXPECT_EQ(scalar_int(ref->get()->db(),
+                         "SELECT COUNT(*) FROM SwiftUnionOwner WHERE scopeKey = 'scope:union-room'"), 1);
+    EXPECT_EQ(scalar_int(ref->get()->db(),
+                         "SELECT COUNT(*) FROM _SwiftTestUnion WHERE scopeKey = 'scope:union-room'"), 1);
+    EXPECT_EQ(scalar_int(ref->get()->db(),
+                         "SELECT COUNT(*) FROM SwiftUnionTarget WHERE scopeKey = 'scope:union-room'"), 1)
+        << "Unmanaged object embedded in a union must be persisted in parent's scopeKey, not 'default'";
+    EXPECT_EQ(scalar_int(ref->get()->db(),
+                         "SELECT COUNT(*) FROM SwiftUnionTarget WHERE scopeKey = 'default'"), 0);
+
+    delete owner_ref;
+    delete leaf_ref;
+    ref->close();
     delete ref;
 }
 

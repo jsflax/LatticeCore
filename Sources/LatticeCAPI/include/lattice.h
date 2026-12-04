@@ -891,6 +891,11 @@ typedef struct {
 
     int32_t background_sync_managed;             // tri-state: 1 = managed (starts suspended), 0 = unmanaged, -1 = keep default (0)
     int32_t sync_autostart;                      // tri-state: 1 = autostart WSS on open, 0 = deferred until resume/connect, -1 = keep default (1)
+
+    // --- appended in 4.0.0 / CAPI 1.3.0 (older callers' struct_size stops before here) ---
+
+    int32_t local_history_mode;                  // 0 = none, 1 = bounded_header_ring, 2 = full_audit_log, -1 = keep default
+    int64_t local_history_max_rows;              // ring cap (> 0) when local_history_mode == 1; sentinel -1 (= 8192)
 } lattice_sync_options_t;
 
 // Fill defaults: struct_size = sizeof(lattice_sync_options_t), every knob at
@@ -1271,6 +1276,13 @@ LATTICE_EXPORT bool lattice_db_cancel_background_sync(lattice_db_t* db);
 // (docs/CAPI-STABILITY.md rule 3); always initialize them with the matching
 // `_init()` helper.
 
+// Local AuditLog history mode (Epoch 10 / 4.0.0, matches lattice::local_history_mode).
+typedef enum {
+    LATTICE_LOCAL_HISTORY_NONE = 0,
+    LATTICE_LOCAL_HISTORY_BOUNDED_HEADER_RING = 1,
+    LATTICE_LOCAL_HISTORY_FULL_AUDIT_LOG = 2,
+} lattice_local_history_mode_t;
+
 // Sync v2 authentication mode (matches wire_v2::auth_mode).
 typedef enum {
     LATTICE_SYNC_V2_AUTH_BEARER = 0,
@@ -1341,6 +1353,15 @@ LATTICE_EXPORT const char* lattice_scoped_get_scope_key(const lattice_scoped_t* 
 // Returns a retained handle to the underlying database; caller must release with lattice_db_release.
 LATTICE_EXPORT lattice_db_t* lattice_scoped_get_db(lattice_scoped_t* scoped);
 
+// Add an unmanaged object stamped into `scoped->scope_key`.
+// Returns a retained handle to `obj` (caller releases), or NULL on error.
+LATTICE_EXPORT lattice_object_t* lattice_scoped_add(lattice_scoped_t* scoped, lattice_object_t* obj);
+LATTICE_EXPORT lattice_object_t* lattice_scoped_add_preserving_global_id(
+    lattice_scoped_t* scoped,
+    lattice_object_t* obj,
+    const char* global_id
+);
+
 // Scoped query and count: automatically filters rows by `scopeKey = <scoped->scope_key>`
 // whenever the target table carries a `scopeKey` column.
 LATTICE_EXPORT lattice_results_t* lattice_scoped_query(
@@ -1404,6 +1425,13 @@ LATTICE_EXPORT lattice_status_t lattice_sync_v2_get_scope_status(
     lattice_db_t* db,
     const char* scope_key,
     lattice_scope_status_t* out_status
+);
+
+// Mark or unmark `scope_key` as pinned (exempt from cold-scope LRU eviction).
+LATTICE_EXPORT lattice_status_t lattice_sync_v2_set_scope_pinned(
+    lattice_db_t* db,
+    const char* scope_key,
+    bool pinned
 );
 
 // Rotate credentials in-place without dropping the Sync v2 WebSocket connection.

@@ -190,7 +190,7 @@ struct wire_value {
 
     bool is_null() const noexcept { return tag() == value_tag::null_val; }
     bool operator==(const wire_value& o) const { return storage == o.storage; }
-    bool operator!=(const wire_value& o) const { return storage != o.storage; }
+    bool operator!=(const wire_value& o) const { return !(*this == o); }
 
     column_value_t to_column_value() const;
     static wire_value from_column_value(const column_value_t& v);
@@ -401,7 +401,7 @@ struct instruction {
     }
 
     bool operator==(const instruction& o) const { return payload == o.payload; }
-    bool operator!=(const instruction& o) const { return payload != o.payload; }
+    bool operator!=(const instruction& o) const { return !(*this == o); }
 };
 
 inline bool instr_scope_enter::operator==(const instr_scope_enter& o) const {

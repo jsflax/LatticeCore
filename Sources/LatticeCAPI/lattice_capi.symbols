@@ -128,6 +128,8 @@ lattice_scheduler_release
 lattice_schema_ext_init
 lattice_schema_format_epoch
 lattice_scope_status_init
+lattice_scoped_add
+lattice_scoped_add_preserving_global_id
 lattice_scoped_count
 lattice_scoped_create
 lattice_scoped_get_db
@@ -149,6 +151,7 @@ lattice_sync_v2_options_init
 lattice_sync_v2_refresh_auth
 lattice_sync_v2_remove_ephemeral_observer
 lattice_sync_v2_send_ephemeral
+lattice_sync_v2_set_scope_pinned
 lattice_sync_v2_subscribe
 lattice_sync_v2_unsubscribe
 lattice_union_case_init

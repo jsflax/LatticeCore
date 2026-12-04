@@ -2343,6 +2343,9 @@ extern "C" void lattice_sync_options_init(lattice_sync_options_t* options) {
     // 3.1.3 / CAPI 1.2.0 tail fields — sentinels keep library defaults.
     options->background_sync_managed = -1;
     options->sync_autostart = -1;
+    // 4.0.0 / CAPI 1.3.0 tail fields — sentinels keep library defaults.
+    options->local_history_mode = -1;
+    options->local_history_max_rows = -1;
 }
 
 static bool apply_sync_options_to_config(
@@ -2417,6 +2420,16 @@ static bool apply_sync_options_to_config(
     }
     if (opts.sync_autostart >= 0) {
         config.sync_autostart = opts.sync_autostart != 0;
+    }
+    if (opts.local_history_mode >= 0) {
+        if (opts.local_history_mode > static_cast<int32_t>(lattice::local_history_mode::full_audit_log)) {
+            set_error("invalid lattice_sync_options_t.local_history_mode");
+            return false;
+        }
+        const int64_t max_rows = opts.local_history_max_rows > 0
+            ? opts.local_history_max_rows
+            : lattice::local_history_config::kDefaultRingMaxRows;
+        config.set_local_history_mode(opts.local_history_mode, max_rows);
     }
     if (opts.sync_filter_json) {
         config.sync_filter = parse_sync_filter_json(opts.sync_filter_json);
@@ -3885,6 +3898,45 @@ extern "C" lattice_db_t* lattice_scoped_get_db(lattice_scoped_t* scoped) {
     return reinterpret_cast<lattice_db_t*>(scoped->db_ref);
 }
 
+extern "C" lattice_object_t* lattice_scoped_add(lattice_scoped_t* scoped, lattice_object_t* obj) {
+    if (!scoped || !scoped->db_ref || !obj) {
+        set_error("null argument");
+        return nullptr;
+    }
+    try {
+        auto* impl = bridge_ref(scoped->db_ref).get();
+        auto* obj_ref = reinterpret_cast<lattice_object_internal*>(obj);
+        impl->add_in_scope(*bridge_ref(obj_ref).get(), scoped->scope_key);
+        obj_ref->retain();
+        return obj;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    }
+}
+
+extern "C" lattice_object_t* lattice_scoped_add_preserving_global_id(
+    lattice_scoped_t* scoped,
+    lattice_object_t* obj,
+    const char* global_id
+) {
+    if (!scoped || !scoped->db_ref || !obj || !global_id || global_id[0] == '\0') {
+        set_error("null or empty argument");
+        return nullptr;
+    }
+    try {
+        auto* impl = bridge_ref(scoped->db_ref).get();
+        auto* obj_ref = reinterpret_cast<lattice_object_internal*>(obj);
+        impl->add_preserving_global_id_in_scope(
+            *bridge_ref(obj_ref).get(), global_id, scoped->scope_key);
+        obj_ref->retain();
+        return obj;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    }
+}
+
 extern "C" lattice_results_t* lattice_scoped_query(
     lattice_scoped_t* scoped,
     const char* table_name,
@@ -4240,6 +4292,32 @@ extern "C" lattice_status_t lattice_sync_v2_get_scope_status(
         const size_t copy_bytes = std::min(out_status->struct_size, sizeof(local));
         std::memcpy(out_status, &local, copy_bytes);
         out_status->struct_size = copy_bytes;
+        return LATTICE_OK;
+    } catch (const std::invalid_argument& e) {
+        set_error(e.what());
+        return LATTICE_ERROR_INVALID_ARGUMENT;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return LATTICE_ERROR_DATABASE;
+    }
+}
+
+extern "C" lattice_status_t lattice_sync_v2_set_scope_pinned(
+    lattice_db_t* db,
+    const char* scope_key,
+    bool pinned
+) {
+    if (!db || !scope_key) {
+        set_error("null argument");
+        return LATTICE_ERROR_NULL_POINTER;
+    }
+    if (scope_key[0] == '\0') {
+        set_error("scope_key must not be empty");
+        return LATTICE_ERROR_INVALID_ARGUMENT;
+    }
+    try {
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        impl->sync_v2_set_scope_pinned(scope_key, pinned);
         return LATTICE_OK;
     } catch (const std::invalid_argument& e) {
         set_error(e.what());

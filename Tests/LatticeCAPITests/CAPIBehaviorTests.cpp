@@ -2509,3 +2509,94 @@ TEST(CAPISyncV2, ScopedParameterizedQueryAndEvictScopeClearRows) {
     lattice_db_close(db);
     lattice_db_release(db);
 }
+
+
+TEST(CAPISyncV2, ScopedAddLocalHistoryModeAndSetScopePinned) {
+    PersonSchema schema;
+
+    // 1. lattice_sync_options_t LocalHistoryMode validation & bounded_header_ring / none open
+    {
+        lattice_sync_options_t bad_opts;
+        lattice_sync_options_init(&bad_opts);
+        EXPECT_EQ(bad_opts.local_history_mode, -1);
+        EXPECT_EQ(bad_opts.local_history_max_rows, -1);
+        bad_opts.local_history_mode = 99;
+        EXPECT_EQ(lattice_db_create_with_sync_options(
+                      nullptr, &schema.schema, 1, nullptr, nullptr, nullptr, &bad_opts),
+                  nullptr);
+    }
+
+    lattice_sync_options_t opts;
+    lattice_sync_options_init(&opts);
+    opts.local_history_mode = LATTICE_LOCAL_HISTORY_BOUNDED_HEADER_RING;
+    opts.local_history_max_rows = 16;
+
+    lattice_db_t* db = lattice_db_create_with_sync_options(
+        nullptr, &schema.schema, 1, nullptr, nullptr, nullptr, &opts);
+    ASSERT_NE(db, nullptr) << (lattice_last_error() ? lattice_last_error() : "");
+
+    lattice_scoped_t* alpha = lattice_scoped_create(db, "room:alpha");
+    lattice_scoped_t* beta = lattice_scoped_create(db, "room:beta");
+    ASSERT_NE(alpha, nullptr);
+    ASSERT_NE(beta, nullptr);
+
+    // 2. lattice_scoped_add stamps room:alpha & room:beta cleanly without mutating scopeKey manually
+    lattice_object_t* a1 = lattice_db_create_object(db, "Person");
+    ASSERT_NE(a1, nullptr);
+    lattice_object_set_string(a1, "name", "AlphaOne");
+    lattice_object_set_int(a1, "age", 21);
+    lattice_object_t* a1_ret = lattice_scoped_add(alpha, a1);
+    ASSERT_NE(a1_ret, nullptr) << (lattice_last_error() ? lattice_last_error() : "");
+    lattice_object_release(a1_ret);
+    lattice_object_release(a1);
+
+    const char* preserved_gid = "12345678-1234-4321-8765-abcdef012345";
+    lattice_object_t* b1 = lattice_db_create_object(db, "Person");
+    ASSERT_NE(b1, nullptr);
+    lattice_object_set_string(b1, "name", "BetaPreserved");
+    lattice_object_set_int(b1, "age", 34);
+    lattice_object_t* b1_ret = lattice_scoped_add_preserving_global_id(beta, b1, preserved_gid);
+    ASSERT_NE(b1_ret, nullptr) << (lattice_last_error() ? lattice_last_error() : "");
+    const char* actual_gid = lattice_object_get_global_id(b1_ret);
+    ASSERT_NE(actual_gid, nullptr);
+    EXPECT_STREQ(actual_gid, preserved_gid);
+    lattice_object_release(b1_ret);
+    lattice_object_release(b1);
+
+    EXPECT_EQ(lattice_scoped_count(alpha, "Person", nullptr), 1u);
+    EXPECT_EQ(lattice_scoped_count(beta, "Person", nullptr), 1u);
+    EXPECT_EQ(lattice_db_count(db, "Person", nullptr), 2u);
+
+    // 3. Evicting room:alpha leaves room:beta completely untouched
+    EXPECT_EQ(lattice_evict_scope(db, "room:alpha"), LATTICE_OK);
+    EXPECT_EQ(lattice_scoped_count(alpha, "Person", nullptr), 0u);
+    EXPECT_EQ(lattice_scoped_count(beta, "Person", nullptr), 1u);
+
+    // 4. lattice_sync_v2_set_scope_pinned toggles pinned flag in _lattice_scopes
+    EXPECT_EQ(lattice_sync_v2_set_scope_pinned(db, "", true), LATTICE_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(lattice_sync_v2_set_scope_pinned(db, "room:beta", true), LATTICE_OK);
+    lattice_scope_status_t st;
+    lattice_scope_status_init(&st);
+    EXPECT_EQ(lattice_sync_v2_get_scope_status(db, "room:beta", &st), LATTICE_OK);
+    EXPECT_TRUE(st.pinned);
+
+    EXPECT_EQ(lattice_sync_v2_set_scope_pinned(db, "room:beta", false), LATTICE_OK);
+    lattice_scope_status_init(&st);
+    EXPECT_EQ(lattice_sync_v2_get_scope_status(db, "room:beta", &st), LATTICE_OK);
+    EXPECT_FALSE(st.pinned);
+
+    lattice_scoped_release(alpha);
+    lattice_scoped_release(beta);
+    lattice_db_close(db);
+    lattice_db_release(db);
+
+    // Also verify LocalHistoryMode::none opens cleanly
+    lattice_sync_options_t none_opts;
+    lattice_sync_options_init(&none_opts);
+    none_opts.local_history_mode = LATTICE_LOCAL_HISTORY_NONE;
+    lattice_db_t* none_db = lattice_db_create_with_sync_options(
+        nullptr, &schema.schema, 1, nullptr, nullptr, nullptr, &none_opts);
+    ASSERT_NE(none_db, nullptr) << (lattice_last_error() ? lattice_last_error() : "");
+    lattice_db_close(none_db);
+    lattice_db_release(none_db);
+}

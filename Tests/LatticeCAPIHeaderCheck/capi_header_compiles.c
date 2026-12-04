@@ -48,6 +48,9 @@ int lattice_capi_header_compiles_as_c11(void) {
     lattice_sync_v2_options_t v2_opts = {0};
     lattice_ephemeral_delta_t ephem = {0};
     lattice_scope_status_t scope_st = {0};
+    lattice_sync_options_t sync_opts = {0};
+    sync_opts.local_history_mode = LATTICE_LOCAL_HISTORY_BOUNDED_HEADER_RING;
+    sync_opts.local_history_max_rows = 8192;
 
     lattice_status_t status = LATTICE_OK;
     lattice_column_type_t col = LATTICE_TYPE_BLOB;
@@ -56,6 +59,7 @@ int lattice_capi_header_compiles_as_c11(void) {
     lattice_websocket_state_t ws_state = LATTICE_WS_CLOSED;
     lattice_websocket_msg_type_t ws_msg = LATTICE_WS_MSG_BINARY;
     lattice_sync_once_result_t sync_res = LATTICE_SYNC_ONCE_COMPLETED;
+    lattice_local_history_mode_t lh_mode = LATTICE_LOCAL_HISTORY_NONE;
     lattice_sync_v2_auth_mode_t v2_auth = LATTICE_SYNC_V2_AUTH_TRANSPORT_MANAGED;
     lattice_scope_state_t sc_state = LATTICE_SCOPE_ACTIVE;
 
@@ -83,7 +87,7 @@ int lattice_capi_header_compiles_as_c11(void) {
 
     (void)prop; (void)constraint; (void)schema; (void)col; (void)kind;
     (void)ucv; (void)uc; (void)udesc; (void)prop_ext; (void)schema_ext;
-    (void)v2_opts; (void)ephem; (void)scope_st; (void)v2_auth; (void)sc_state;
+    (void)v2_opts; (void)ephem; (void)scope_st; (void)sync_opts; (void)lh_mode; (void)v2_auth; (void)sc_state;
     (void)metric; (void)ws_state; (void)ws_msg; (void)db; (void)obj;
     (void)results; (void)list; (void)uval; (void)sched; (void)ws; (void)factory;
     (void)migration_v2; (void)cfg_pin; (void)on_destroy; (void)on_ephem;

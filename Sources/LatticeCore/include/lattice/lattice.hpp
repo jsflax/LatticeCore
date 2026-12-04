@@ -5646,12 +5646,20 @@ private:
         register_union_internal_table(union_table_name, parent_table, property_name);
 
         // The same descriptor drives both a new table and trigger-only upgrades.
+        auto union_col_name = [](const union_case& c, size_t vi) -> std::string {
+            const auto& v = c.values[vi];
+            if (c.values.size() == 1 && v.param_name.empty()) {
+                return c.case_name;
+            }
+            const std::string key = v.param_name.empty()
+                ? ("_" + std::to_string(vi)) : v.param_name;
+            return c.case_name + "__" + key;
+        };
+
         std::vector<std::pair<std::string, column_type>> columns{{"\"case\"", column_type::text}};
         for (const auto& c : desc.cases) {
-            for (const auto& value : c.values) {
-                const auto name = c.values.size() == 1 && value.param_name.empty()
-                    ? c.case_name : c.case_name + "__" + value.param_name;
-                columns.emplace_back(name, value.type);
+            for (size_t vi = 0; vi < c.values.size(); ++vi) {
+                columns.emplace_back(union_col_name(c, vi), c.values[vi].type);
             }
         }
 
@@ -5663,13 +5671,10 @@ private:
             bool needs_rebuild = false;
             for (const auto& c : desc.cases) {
                 if (c.values.empty()) continue;
-                if (c.values.size() == 1 && c.values[0].param_name.empty()) {
-                    if (existing_cols.find(c.case_name) == existing_cols.end())
+                for (size_t vi = 0; vi < c.values.size(); ++vi) {
+                    if (existing_cols.find(union_col_name(c, vi)) == existing_cols.end()) {
                         needs_rebuild = true;
-                } else {
-                    for (const auto& v : c.values) {
-                        if (existing_cols.find(c.case_name + "__" + v.param_name) == existing_cols.end())
-                            needs_rebuild = true;
+                        break;
                     }
                 }
                 if (needs_rebuild) break;
@@ -5766,16 +5771,10 @@ private:
                 case_to_cols[c.case_name] = {};
                 continue;
             }
-            if (c.values.size() == 1 && c.values[0].param_name.empty()) {
-                std::string col = c.case_name;
-                sql << ", " << col << " " << sql_type_string(c.values[0].type);
+            for (size_t vi = 0; vi < c.values.size(); ++vi) {
+                const std::string col = union_col_name(c, vi);
+                sql << ", " << col << " " << sql_type_string(c.values[vi].type);
                 cols.push_back(col);
-            } else {
-                for (const auto& val : c.values) {
-                    std::string col = c.case_name + "__" + val.param_name;
-                    sql << ", " << col << " " << sql_type_string(val.type);
-                    cols.push_back(col);
-                }
             }
             case_to_cols[c.case_name] = cols;
             all_case_cols.insert(all_case_cols.end(), cols.begin(), cols.end());

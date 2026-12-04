@@ -66,6 +66,8 @@ add_library(LatticeCore STATIC
     Sources/LatticeCore/src/schema.cpp
     Sources/LatticeCore/src/scheduler.cpp
     Sources/LatticeCore/src/sync.cpp
+    Sources/LatticeCore/src/wire_v2.cpp
+    Sources/LatticeCore/src/sync_v2.cpp
     Sources/LatticeCore/src/network.cpp
     Sources/LatticeCore/src/ipc.cpp
     Sources/LatticeCore/src/lattice.cpp
@@ -242,6 +244,9 @@ add_executable(LatticeCoreTests
     Tests/LatticeCoreTests/HistoryGenerationOwnershipTests.cpp
     Tests/LatticeCoreTests/AuditReadFenceTests.cpp
     Tests/LatticeCoreTests/SyncPerfBench.cpp
+    Tests/LatticeCoreTests/hlc_tests.cpp
+    Tests/LatticeCoreTests/wire_v2_tests.cpp
+    Tests/LatticeCoreTests/sync_v2_convergence_tests.cpp
     Tests/LatticeCoreTests/CAPISurfaceTests.cpp
     Tests/LatticeCAPIHeaderCheck/capi_header_compiles.c
 )
@@ -306,6 +311,26 @@ include(GoogleTest)
 gtest_discover_tests(LatticeCoreTests)
 gtest_discover_tests(LatticeExistingSchemaAccessTests TEST_PREFIX "Focused.")
 gtest_discover_tests(LatticePendingImportTests)
+
+# Focused Sync v2 engine suite (HLC, binary wire_v2, outbox coalescer, convergence).
+add_executable(LatticeSyncV2Tests
+    Tests/LatticeCoreTests/hlc_tests.cpp
+    Tests/LatticeCoreTests/wire_v2_tests.cpp
+    Tests/LatticeCoreTests/sync_v2_convergence_tests.cpp
+)
+target_link_libraries(LatticeSyncV2Tests PRIVATE LatticeCore gtest_main)
+gtest_discover_tests(LatticeSyncV2Tests TEST_PREFIX "SyncV2.")
+
+# Focused C11 header + CAPI surface freeze verification target.
+add_executable(LatticeCAPISurfaceTests
+    Tests/LatticeCoreTests/CAPISurfaceTests.cpp
+    Tests/LatticeCAPIHeaderCheck/capi_header_compiles.c
+)
+target_link_libraries(LatticeCAPISurfaceTests PRIVATE gtest_main)
+target_include_directories(LatticeCAPISurfaceTests PRIVATE
+    Tests/LatticeCAPIHeaderCheck/include
+    Sources/LatticeCAPI/include)
+gtest_discover_tests(LatticeCAPISurfaceTests TEST_PREFIX "Surface.")
 
 # =============================================================================
 # LatticeCAPITests - behavioral tests against the C ABI (links the C surface)

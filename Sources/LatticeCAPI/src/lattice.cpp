@@ -3,6 +3,7 @@
 #include <dynamic_object.hpp>
 #include <list.hpp>
 #include <lattice/sync.hpp>
+#include <lattice/sync_v2.hpp>
 #include <lattice/network.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -91,6 +92,7 @@ struct lattice_results_internal {
 // Defined with the sync-observer registry near the end of this file; called
 // from lattice_db_close so observers' destroy callbacks fire on close.
 static void capi_teardown_sync_observers(lattice::swift_lattice* impl) noexcept;
+static void capi_teardown_sync_v2(lattice::swift_lattice* impl) noexcept;
 
 // =============================================================================
 // Error Handling
@@ -137,11 +139,13 @@ extern "C" bool lattice_capi_has_feature(const char* feature) {
         "rollback",
         "row_cache",
         "schema_v2",
+        "scoped_lattice",
         "statement_counters",
         "sync",
         "sync_filter",
         "sync_progress",
         "sync_tuning",
+        "sync_v2",
         "to_json",
         "transactions",
         "union",
@@ -214,6 +218,9 @@ extern "C" void lattice_db_close(lattice_db_t* db) {
     // no callback lands mid-close (documented in lattice.h).
     try {
         capi_teardown_sync_observers(bridge_ref(ref).get());
+    } catch (...) {}
+    try {
+        capi_teardown_sync_v2(bridge_ref(ref).get());
     } catch (...) {}
     try {
         bridge_ref(ref).get()->close();
@@ -3810,5 +3817,714 @@ extern "C" bool lattice_db_cancel_background_sync(lattice_db_t* db) {
         return generation != 0 && impl->cancel_background_sync(generation);
     } catch (...) {
         return false;
+    }
+}
+
+// =============================================================================
+// ScopedLattice & Binary Sync v2 (4.0.0 / CAPI 1.3.0)
+// =============================================================================
+
+namespace {
+
+struct capi_ephemeral_observer {
+    uint64_t token = 0;
+    void* context = nullptr;
+    lattice_ephemeral_delta_fn callback = nullptr;
+    void (*destroy)(void*) = nullptr;
+};
+
+struct capi_sync_v2_slot {
+    std::shared_ptr<lattice::synchronizer_v2> sync;
+    std::mutex obs_mutex;
+    std::vector<capi_ephemeral_observer> observers;
+};
+
+std::mutex g_sync_v2_mutex;
+std::unordered_map<lattice::swift_lattice*, std::shared_ptr<capi_sync_v2_slot>> g_sync_v2_slots;
+std::atomic<uint64_t> g_ephemeral_observer_seq{0};
+
+std::shared_ptr<capi_sync_v2_slot> get_or_create_sync_v2_slot(lattice::swift_lattice* impl) {
+    std::lock_guard<std::mutex> lock(g_sync_v2_mutex);
+    auto& slot = g_sync_v2_slots[impl];
+    if (!slot) slot = std::make_shared<capi_sync_v2_slot>();
+    return slot;
+}
+
+std::shared_ptr<capi_sync_v2_slot> find_sync_v2_slot(lattice::swift_lattice* impl) {
+    std::lock_guard<std::mutex> lock(g_sync_v2_mutex);
+    auto it = g_sync_v2_slots.find(impl);
+    return it == g_sync_v2_slots.end() ? nullptr : it->second;
+}
+
+void dispatch_ephemeral_to_slot(const std::weak_ptr<capi_sync_v2_slot>& weak_slot,
+                                const lattice::wire_v2::msg_ephemeral_delta& msg) {
+    auto slot = weak_slot.lock();
+    if (!slot) return;
+    std::vector<capi_ephemeral_observer> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(slot->obs_mutex);
+        snapshot = slot->observers;
+    }
+    lattice_ephemeral_delta_t c_delta;
+    lattice_ephemeral_delta_init(&c_delta);
+    c_delta.scope_key = msg.scope_key.c_str();
+    std::memcpy(c_delta.stream_id, msg.stream_id.bytes.data(), 16);
+    c_delta.seq = msg.seq;
+    c_delta.payload = msg.payload.empty() ? nullptr : msg.payload.data();
+    c_delta.payload_size = msg.payload.size();
+
+    for (const auto& obs : snapshot) {
+        if (obs.callback) {
+            obs.callback(obs.context, &c_delta);
+        }
+    }
+}
+
+lattice::schema_intern_map build_schema_intern_map(lattice::swift_lattice* impl) {
+    lattice::schema_intern_map map;
+    for (const auto& table_name : impl->dynamic_table_names()) {
+        lattice::sync_v2_table_schema tbl;
+        tbl.name = table_name;
+        tbl.kind = lattice::wire_v2::table_kind::model;
+        for (const auto& prop : impl->dynamic_properties_for(table_name)) {
+            if (prop.kind == lattice::property_kind::primitive ||
+                prop.kind == lattice::property_kind::link ||
+                prop.kind == lattice::property_kind::union_type) {
+                lattice::sync_v2_column_schema col;
+                col.name = prop.column_name.empty() ? prop.name : prop.column_name;
+                col.type = prop.type;
+                col.nullable = prop.nullable;
+                col.is_vector = prop.is_vector;
+                col.is_geo_bounds = prop.is_geo_bounds;
+                tbl.columns.push_back(std::move(col));
+            }
+            if ((prop.kind == lattice::property_kind::list ||
+                 prop.kind == lattice::property_kind::virtual_list) &&
+                !prop.link_table.empty()) {
+                lattice::sync_v2_table_schema lt;
+                lt.name = prop.link_table;
+                lt.kind = lattice::wire_v2::table_kind::link_list;
+                lt.lhs_table = table_name;
+                lt.rhs_table = prop.target_table;
+                lt.is_virtual = (prop.kind == lattice::property_kind::virtual_list);
+                map.register_table(std::move(lt));
+            }
+            if (prop.kind == lattice::property_kind::virtual_link && !prop.link_table.empty()) {
+                lattice::sync_v2_table_schema lt;
+                lt.name = prop.link_table;
+                lt.kind = lattice::wire_v2::table_kind::link_to_one;
+                lt.lhs_table = table_name;
+                lt.rhs_table = prop.target_table;
+                lt.is_virtual = true;
+                map.register_table(std::move(lt));
+            }
+            if (prop.kind == lattice::property_kind::union_type &&
+                !prop.union_desc.union_table_name.empty()) {
+                lattice::sync_v2_table_schema ut;
+                ut.name = prop.union_desc.union_table_name;
+                ut.kind = lattice::wire_v2::table_kind::union_table;
+                for (const auto& c : prop.union_desc.cases) {
+                    for (const auto& v : c.values) {
+                        lattice::sync_v2_column_schema uc;
+                        uc.name = (c.values.size() == 1 && v.param_name.empty())
+                            ? c.case_name
+                            : (c.case_name + "__" + v.param_name);
+                        uc.type = v.type;
+                        ut.columns.push_back(std::move(uc));
+                    }
+                }
+                map.register_table(std::move(ut));
+            }
+            if (prop.is_geo_bounds) {
+                const std::string geo_list_tbl = "_" + table_name + "_" + prop.name;
+                if (impl->db().table_exists(geo_list_tbl)) {
+                    lattice::sync_v2_table_schema gt;
+                    gt.name = geo_list_tbl;
+                    gt.kind = lattice::wire_v2::table_kind::geo_list;
+                    map.register_table(std::move(gt));
+                }
+            }
+        }
+        map.register_table(std::move(tbl));
+    }
+    return map;
+}
+
+std::string sql_escape_single_quotes(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '\'') out += "''";
+        else out += c;
+    }
+    return out;
+}
+
+}  // namespace
+
+struct lattice_scoped {
+    lattice_db_internal* db_ref = nullptr;
+    std::string scope_key;
+};
+
+static void capi_teardown_sync_v2(lattice::swift_lattice* impl) noexcept {
+    if (!impl) return;
+    std::shared_ptr<capi_sync_v2_slot> slot;
+    {
+        std::lock_guard<std::mutex> lock(g_sync_v2_mutex);
+        auto it = g_sync_v2_slots.find(impl);
+        if (it == g_sync_v2_slots.end()) return;
+        slot = std::move(it->second);
+        g_sync_v2_slots.erase(it);
+    }
+    if (!slot) return;
+    if (slot->sync) {
+        try { slot->sync->disconnect(); } catch (...) {}
+        slot->sync.reset();
+    }
+    std::vector<capi_ephemeral_observer> obs;
+    {
+        std::lock_guard<std::mutex> lock(slot->obs_mutex);
+        obs.swap(slot->observers);
+    }
+    for (const auto& o : obs) {
+        if (o.destroy) {
+            try { o.destroy(o.context); } catch (...) {}
+        }
+    }
+}
+
+extern "C" void lattice_sync_v2_options_init(lattice_sync_v2_options_t* options) {
+    if (!options) return;
+    std::memset(options, 0, sizeof(*options));
+    options->struct_size = sizeof(lattice_sync_v2_options_t);
+    options->auth_mode = LATTICE_SYNC_V2_AUTH_BEARER;
+    options->max_frame_bytes = static_cast<uint32_t>(lattice::wire_v2::kMaxUncompressedFrameBytes);
+    options->enable_zstd = false;
+    options->enable_intern = true;
+    options->auto_reconnect = true;
+}
+
+extern "C" void lattice_ephemeral_delta_init(lattice_ephemeral_delta_t* delta) {
+    if (!delta) return;
+    std::memset(delta, 0, sizeof(*delta));
+    delta->struct_size = sizeof(lattice_ephemeral_delta_t);
+}
+
+extern "C" void lattice_scope_status_init(lattice_scope_status_t* status) {
+    if (!status) return;
+    std::memset(status, 0, sizeof(*status));
+    status->struct_size = sizeof(lattice_scope_status_t);
+}
+
+extern "C" lattice_scoped_t* lattice_scoped_create(lattice_db_t* db, const char* scope_key) {
+    if (!db || !scope_key || scope_key[0] == '\0') {
+        set_error("db and non-empty scope_key are required");
+        return nullptr;
+    }
+    try {
+        auto* db_ref = reinterpret_cast<lattice_db_internal*>(db);
+        db_ref->retain();
+        auto* scoped = new lattice_scoped();
+        scoped->db_ref = db_ref;
+        scoped->scope_key = scope_key;
+        return scoped;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    }
+}
+
+extern "C" void lattice_scoped_release(lattice_scoped_t* scoped) {
+    if (!scoped) return;
+    if (scoped->db_ref) {
+        if (scoped->db_ref->release()) {
+            delete scoped->db_ref;
+        }
+    }
+    delete scoped;
+}
+
+extern "C" const char* lattice_scoped_get_scope_key(const lattice_scoped_t* scoped) {
+    if (!scoped) return nullptr;
+    return scoped->scope_key.c_str();
+}
+
+extern "C" lattice_db_t* lattice_scoped_get_db(lattice_scoped_t* scoped) {
+    if (!scoped || !scoped->db_ref) return nullptr;
+    scoped->db_ref->retain();
+    return reinterpret_cast<lattice_db_t*>(scoped->db_ref);
+}
+
+extern "C" lattice_results_t* lattice_scoped_query(
+    lattice_scoped_t* scoped,
+    const char* table_name,
+    const char* where_clause,
+    const char* order_by,
+    int64_t limit,
+    int64_t offset
+) {
+    if (!scoped || !scoped->db_ref || !table_name) {
+        set_error("null argument");
+        return nullptr;
+    }
+    try {
+        auto* impl = bridge_ref(scoped->db_ref).get();
+        const auto cols = impl->db().get_table_info(table_name);
+        std::string combined_where;
+        if (cols.count("scopeKey") > 0) {
+            combined_where = "\"scopeKey\" = '" + sql_escape_single_quotes(scoped->scope_key) + "'";
+            if (where_clause && where_clause[0] != '\0') {
+                combined_where = "(" + combined_where + ") AND (" + std::string(where_clause) + ")";
+            }
+        } else if (scoped->scope_key != "default") {
+            // Unscoped table has no rows in non-default scopes
+            auto* empty = new lattice_results_internal();
+            return reinterpret_cast<lattice_results_t*>(empty);
+        } else if (where_clause && where_clause[0] != '\0') {
+            combined_where = where_clause;
+        }
+
+        return lattice_db_query(
+            reinterpret_cast<lattice_db_t*>(scoped->db_ref),
+            table_name,
+            combined_where.empty() ? nullptr : combined_where.c_str(),
+            order_by,
+            limit,
+            offset);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    }
+}
+
+extern "C" size_t lattice_scoped_count(
+    lattice_scoped_t* scoped,
+    const char* table_name,
+    const char* where_clause
+) {
+    if (!scoped || !scoped->db_ref || !table_name) return 0;
+    try {
+        auto* impl = bridge_ref(scoped->db_ref).get();
+        const auto cols = impl->db().get_table_info(table_name);
+        std::string combined_where;
+        if (cols.count("scopeKey") > 0) {
+            combined_where = "\"scopeKey\" = '" + sql_escape_single_quotes(scoped->scope_key) + "'";
+            if (where_clause && where_clause[0] != '\0') {
+                combined_where = "(" + combined_where + ") AND (" + std::string(where_clause) + ")";
+            }
+        } else if (scoped->scope_key != "default") {
+            return 0;
+        } else if (where_clause && where_clause[0] != '\0') {
+            combined_where = where_clause;
+        }
+
+        return lattice_db_count(
+            reinterpret_cast<lattice_db_t*>(scoped->db_ref),
+            table_name,
+            combined_where.empty() ? nullptr : combined_where.c_str());
+    } catch (...) {
+        return 0;
+    }
+}
+
+extern "C" lattice_status_t lattice_db_enable_sync_v2(
+    lattice_db_t* db,
+    const lattice_sync_v2_options_t* options
+) {
+    if (!db || !options) {
+        set_error("null argument");
+        return LATTICE_ERROR_NULL_POINTER;
+    }
+    if (options->struct_size == 0) {
+        set_error("options->struct_size must be initialized via lattice_sync_v2_options_init()");
+        return LATTICE_ERROR_INVALID_ARGUMENT;
+    }
+    try {
+        lattice_sync_v2_options_t opts;
+        lattice_sync_v2_options_init(&opts);
+        std::memcpy(&opts, options, std::min(options->struct_size, sizeof(opts)));
+
+        if (!opts.wss_endpoint || opts.wss_endpoint[0] == '\0') {
+            set_error("wss_endpoint is required");
+            return LATTICE_ERROR_INVALID_ARGUMENT;
+        }
+        if (opts.auth_mode != LATTICE_SYNC_V2_AUTH_BEARER &&
+            opts.auth_mode != LATTICE_SYNC_V2_AUTH_TRANSPORT_MANAGED) {
+            set_error("invalid auth_mode");
+            return LATTICE_ERROR_INVALID_ARGUMENT;
+        }
+
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        auto factory = lattice::get_network_factory();
+        if (!factory) {
+            set_error("no network factory registered for sync v2");
+            return LATTICE_ERROR_INVALID_ARGUMENT;
+        }
+        auto transport = factory->create_sync_transport();
+        if (!transport) {
+            set_error("network factory returned null sync transport");
+            return LATTICE_ERROR_DATABASE;
+        }
+
+        lattice::sync_v2_config cfg;
+        cfg.websocket_url = opts.wss_endpoint;
+        cfg.auth_mode = static_cast<lattice::wire_v2::auth_mode>(opts.auth_mode);
+        if (opts.auth_token) cfg.auth_token = opts.auth_token;
+        if (opts.client_id && opts.client_id[0] != '\0') cfg.client_id = opts.client_id;
+        cfg.actor_hash = opts.actor_hash;
+        if (opts.schema_digest && opts.schema_digest_size > 0) {
+            cfg.schema_digest.assign(opts.schema_digest, opts.schema_digest + opts.schema_digest_size);
+        }
+        if (opts.pinned_server_certificate_sha256) {
+            cfg.pinned_server_certificate_sha256 = opts.pinned_server_certificate_sha256;
+        }
+        if (opts.max_frame_bytes > 0) {
+            cfg.max_frame_bytes = opts.max_frame_bytes;
+        }
+        cfg.enable_zstd = opts.enable_zstd;
+        cfg.enable_intern = opts.enable_intern;
+        cfg.auto_reconnect = opts.auto_reconnect;
+
+        // Pick up any previously requested scopes persisted in _lattice_scopes
+        lattice::ensure_sync_v2_tables(impl->db());
+        for (const auto& rec : lattice::list_scope_records(impl->db())) {
+            if (rec.state == lattice::scope_state::subscribing ||
+                rec.state == lattice::scope_state::active ||
+                rec.state == lattice::scope_state::bootstrapping) {
+                cfg.initial_scopes.push_back(rec.scope_key);
+            }
+        }
+
+        auto schema_map = build_schema_intern_map(impl);
+        auto sync = std::make_shared<lattice::synchronizer_v2>(
+            impl->db(), std::move(schema_map), std::move(cfg), std::move(transport));
+
+        auto slot = get_or_create_sync_v2_slot(impl);
+        std::weak_ptr<capi_sync_v2_slot> weak_slot = slot;
+        sync->set_on_ephemeral_delta([weak_slot](const lattice::wire_v2::msg_ephemeral_delta& delta) {
+            dispatch_ephemeral_to_slot(weak_slot, delta);
+        });
+
+        {
+            std::lock_guard<std::mutex> lock(g_sync_v2_mutex);
+            if (slot->sync) {
+                slot->sync->disconnect();
+            }
+            slot->sync = sync;
+        }
+
+        sync->connect();
+        return LATTICE_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return LATTICE_ERROR_DATABASE;
+    }
+}
+
+extern "C" lattice_status_t lattice_db_disable_sync_v2(lattice_db_t* db) {
+    if (!db) {
+        set_error("null argument");
+        return LATTICE_ERROR_NULL_POINTER;
+    }
+    try {
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        auto slot = find_sync_v2_slot(impl);
+        if (slot && slot->sync) {
+            slot->sync->disconnect();
+            std::lock_guard<std::mutex> lock(g_sync_v2_mutex);
+            slot->sync.reset();
+        }
+        return LATTICE_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return LATTICE_ERROR_DATABASE;
+    }
+}
+
+extern "C" lattice_status_t lattice_sync_v2_subscribe(
+    lattice_db_t* db,
+    const char* const* scope_keys,
+    size_t scope_count
+) {
+    if (!db || (scope_count > 0 && !scope_keys)) {
+        set_error("null argument");
+        return LATTICE_ERROR_NULL_POINTER;
+    }
+    try {
+        std::vector<std::string> scopes;
+        scopes.reserve(scope_count);
+        for (size_t i = 0; i < scope_count; ++i) {
+            if (!scope_keys[i] || scope_keys[i][0] == '\0') {
+                set_error("scope_keys contains null or empty string");
+                return LATTICE_ERROR_INVALID_ARGUMENT;
+            }
+            scopes.emplace_back(scope_keys[i]);
+        }
+
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        auto slot = find_sync_v2_slot(impl);
+        if (slot && slot->sync) {
+            slot->sync->subscribe(scopes);
+        } else {
+            lattice::ensure_sync_v2_tables(impl->db());
+            const double now_s = std::chrono::duration<double>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            for (const auto& sk : scopes) {
+                auto rec = lattice::read_scope_record(impl->db(), sk)
+                    .value_or(lattice::scope_record{sk, 0, lattice::scope_state::unsubscribed, 0.0, false});
+                rec.state = lattice::scope_state::subscribing;
+                rec.last_accessed_at = now_s;
+                lattice::upsert_scope_record(impl->db(), rec);
+            }
+        }
+        return LATTICE_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return LATTICE_ERROR_DATABASE;
+    }
+}
+
+extern "C" lattice_status_t lattice_sync_v2_unsubscribe(
+    lattice_db_t* db,
+    const char* const* scope_keys,
+    size_t scope_count
+) {
+    if (!db || (scope_count > 0 && !scope_keys)) {
+        set_error("null argument");
+        return LATTICE_ERROR_NULL_POINTER;
+    }
+    try {
+        std::vector<std::string> scopes;
+        scopes.reserve(scope_count);
+        for (size_t i = 0; i < scope_count; ++i) {
+            if (!scope_keys[i] || scope_keys[i][0] == '\0') {
+                set_error("scope_keys contains null or empty string");
+                return LATTICE_ERROR_INVALID_ARGUMENT;
+            }
+            scopes.emplace_back(scope_keys[i]);
+        }
+
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        auto slot = find_sync_v2_slot(impl);
+        if (slot && slot->sync) {
+            slot->sync->unsubscribe(scopes);
+        } else {
+            lattice::ensure_sync_v2_tables(impl->db());
+            const double now_s = std::chrono::duration<double>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            for (const auto& sk : scopes) {
+                if (auto rec = lattice::read_scope_record(impl->db(), sk)) {
+                    rec->state = lattice::scope_state::unsubscribed;
+                    rec->last_accessed_at = now_s;
+                    lattice::upsert_scope_record(impl->db(), *rec);
+                }
+            }
+        }
+        return LATTICE_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return LATTICE_ERROR_DATABASE;
+    }
+}
+
+extern "C" lattice_status_t lattice_evict_scope(lattice_db_t* db, const char* scope_key) {
+    if (!db || !scope_key) {
+        set_error("null argument");
+        return LATTICE_ERROR_NULL_POINTER;
+    }
+    if (scope_key[0] == '\0') {
+        set_error("scope_key must not be empty");
+        return LATTICE_ERROR_INVALID_ARGUMENT;
+    }
+    try {
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        auto slot = find_sync_v2_slot(impl);
+        if (slot && slot->sync) {
+            slot->sync->evict_scope(scope_key);
+        } else {
+            lattice::ensure_sync_v2_tables(impl->db());
+            auto schema_map = build_schema_intern_map(impl);
+            lattice::sync_v2_applier::evict_scope_local(impl->db(), schema_map, scope_key);
+        }
+        return LATTICE_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return LATTICE_ERROR_DATABASE;
+    }
+}
+
+extern "C" lattice_status_t lattice_sync_v2_send_ephemeral(
+    lattice_db_t* db,
+    const lattice_ephemeral_delta_t* delta
+) {
+    if (!db || !delta) {
+        set_error("null argument");
+        return LATTICE_ERROR_NULL_POINTER;
+    }
+    if (delta->struct_size == 0) {
+        set_error("delta->struct_size must be initialized via lattice_ephemeral_delta_init()");
+        return LATTICE_ERROR_INVALID_ARGUMENT;
+    }
+    try {
+        lattice_ephemeral_delta_t d;
+        lattice_ephemeral_delta_init(&d);
+        std::memcpy(&d, delta, std::min(delta->struct_size, sizeof(d)));
+
+        if (!d.scope_key || d.scope_key[0] == '\0') {
+            set_error("delta->scope_key is required");
+            return LATTICE_ERROR_INVALID_ARGUMENT;
+        }
+        if (d.payload_size > 0 && !d.payload) {
+            set_error("delta->payload is null with non-zero payload_size");
+            return LATTICE_ERROR_INVALID_ARGUMENT;
+        }
+
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        auto slot = find_sync_v2_slot(impl);
+        if (!slot || !slot->sync) {
+            set_error("sync v2 is not enabled on this database");
+            return LATTICE_ERROR_INVALID_ARGUMENT;
+        }
+
+        lattice::uuid_t stream_id;
+        std::memcpy(stream_id.bytes.data(), d.stream_id, 16);
+        std::vector<uint8_t> payload;
+        if (d.payload_size > 0) {
+            payload.assign(d.payload, d.payload + d.payload_size);
+        }
+
+        if (!slot->sync->send_ephemeral_delta(d.scope_key, stream_id, d.seq, payload)) {
+            set_error("sync v2 transport is not ready");
+            return LATTICE_ERROR_DATABASE;
+        }
+        return LATTICE_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return LATTICE_ERROR_DATABASE;
+    }
+}
+
+extern "C" uint64_t lattice_sync_v2_observe_ephemeral(
+    lattice_db_t* db,
+    void* context,
+    lattice_ephemeral_delta_fn callback,
+    void (*destroy)(void*)
+) {
+    if (!db || !callback) {
+        set_error("null argument");
+        return 0;
+    }
+    try {
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        auto slot = get_or_create_sync_v2_slot(impl);
+        const uint64_t token = g_ephemeral_observer_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+        {
+            std::lock_guard<std::mutex> lock(slot->obs_mutex);
+            slot->observers.push_back({token, context, callback, destroy});
+        }
+        if (slot->sync) {
+            std::weak_ptr<capi_sync_v2_slot> weak_slot = slot;
+            slot->sync->set_on_ephemeral_delta([weak_slot](const lattice::wire_v2::msg_ephemeral_delta& delta) {
+                dispatch_ephemeral_to_slot(weak_slot, delta);
+            });
+        }
+        return token;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    }
+}
+
+extern "C" void lattice_sync_v2_remove_ephemeral_observer(lattice_db_t* db, uint64_t token) {
+    if (!db || token == 0) return;
+    try {
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        auto slot = find_sync_v2_slot(impl);
+        if (!slot) return;
+        capi_ephemeral_observer removed{};
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(slot->obs_mutex);
+            for (auto it = slot->observers.begin(); it != slot->observers.end(); ++it) {
+                if (it->token == token) {
+                    removed = *it;
+                    slot->observers.erase(it);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (found && removed.destroy) {
+            removed.destroy(removed.context);
+        }
+    } catch (...) {}
+}
+
+extern "C" lattice_status_t lattice_sync_v2_get_scope_status(
+    lattice_db_t* db,
+    const char* scope_key,
+    lattice_scope_status_t* out_status
+) {
+    if (!db || !scope_key || !out_status) {
+        set_error("null argument");
+        return LATTICE_ERROR_NULL_POINTER;
+    }
+    if (scope_key[0] == '\0' || out_status->struct_size == 0) {
+        set_error("invalid scope_key or uninitialized out_status->struct_size");
+        return LATTICE_ERROR_INVALID_ARGUMENT;
+    }
+    try {
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        lattice::ensure_sync_v2_tables(impl->db());
+        const auto rec = lattice::read_scope_record(impl->db(), scope_key);
+
+        lattice_scope_status_t local;
+        lattice_scope_status_init(&local);
+        if (rec.has_value()) {
+            local.watermark_seq = rec->watermark_seq;
+            local.state = static_cast<int32_t>(rec->state);
+            local.pinned = rec->pinned;
+        }
+        const size_t copy_bytes = std::min(out_status->struct_size, sizeof(local));
+        std::memcpy(out_status, &local, copy_bytes);
+        out_status->struct_size = copy_bytes;
+        return LATTICE_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return LATTICE_ERROR_DATABASE;
+    }
+}
+
+extern "C" lattice_status_t lattice_sync_v2_refresh_auth(
+    lattice_db_t* db,
+    int32_t auth_mode,
+    const char* auth_token
+) {
+    if (!db) {
+        set_error("null argument");
+        return LATTICE_ERROR_NULL_POINTER;
+    }
+    if (auth_mode != LATTICE_SYNC_V2_AUTH_BEARER &&
+        auth_mode != LATTICE_SYNC_V2_AUTH_TRANSPORT_MANAGED) {
+        set_error("invalid auth_mode");
+        return LATTICE_ERROR_INVALID_ARGUMENT;
+    }
+    try {
+        auto* impl = bridge_ref(reinterpret_cast<lattice_db_internal*>(db)).get();
+        auto slot = find_sync_v2_slot(impl);
+        if (!slot || !slot->sync) {
+            set_error("sync v2 is not enabled on this database");
+            return LATTICE_ERROR_INVALID_ARGUMENT;
+        }
+        const std::string tok = auth_token ? auth_token : "";
+        if (!slot->sync->refresh_auth(static_cast<lattice::wire_v2::auth_mode>(auth_mode), tok)) {
+            set_error("sync v2 transport is not ready");
+            return LATTICE_ERROR_DATABASE;
+        }
+        return LATTICE_OK;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return LATTICE_ERROR_DATABASE;
     }
 }

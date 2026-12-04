@@ -2025,7 +2025,7 @@ struct MockCapiWsRelay {
 TEST(CAPIBackgroundSync, V120FeatureStringAndVersion) {
     EXPECT_TRUE(lattice_capi_has_feature("background_sync"));
     EXPECT_GE(lattice_capi_version(), 1002000u);
-    EXPECT_STREQ(lattice_capi_version_string(), "1.2.0");
+    EXPECT_STREQ(lattice_capi_version_string(), LATTICE_CAPI_VERSION_STRING);
 }
 
 TEST(CAPIBackgroundSync, ManagedFiniteSyncOnceRoundTripAndSettlement) {
@@ -2202,4 +2202,201 @@ TEST(CAPIBackgroundSync, BudgetExhaustedAndCancellationSettleCleanly) {
     lattice_sync_cancellation_release(cancel_tok);
     lattice_db_close(db);
     lattice_db_release(db);
+}
+
+TEST(CAPISyncV2, V130VersionFeaturesScopedAndSyncV2Lifecycle) {
+    EXPECT_TRUE(lattice_capi_has_feature("scoped_lattice"));
+    EXPECT_TRUE(lattice_capi_has_feature("sync_v2"));
+    EXPECT_GE(lattice_capi_version(), 1003000u);
+    EXPECT_STREQ(lattice_capi_version_string(), "1.3.0");
+
+    PersonSchema schema;
+    lattice_db_t* db = lattice_db_create_with_schemas(nullptr, &schema.schema, 1);
+    ASSERT_NE(db, nullptr);
+
+    lattice_object_t* p = add_person(db, "Alice", 30);
+    ASSERT_NE(p, nullptr);
+    lattice_object_release(p);
+
+    // Scoped view creation, key access, db retention, and query/count
+    lattice_scoped_t* def_scope = lattice_scoped_create(db, "default");
+    ASSERT_NE(def_scope, nullptr);
+    EXPECT_STREQ(lattice_scoped_get_scope_key(def_scope), "default");
+    EXPECT_EQ(lattice_scoped_count(def_scope, "Person", nullptr), 1u);
+    lattice_results_t* res = lattice_scoped_query(def_scope, "Person", nullptr, nullptr, 0, 0);
+    ASSERT_NE(res, nullptr);
+    EXPECT_EQ(lattice_results_count(res), 1u);
+    lattice_results_free(res);
+
+    lattice_db_t* retained_db = lattice_scoped_get_db(def_scope);
+    ASSERT_NE(retained_db, nullptr);
+    lattice_db_release(retained_db);
+    lattice_scoped_release(def_scope);
+
+    // Offline subscribe / unsubscribe / get_scope_status / evict_scope
+    const char* scopes[] = {"room:alpha", "room:beta"};
+    EXPECT_EQ(lattice_sync_v2_subscribe(db, scopes, 2), LATTICE_OK);
+
+    lattice_scope_status_t st;
+    lattice_scope_status_init(&st);
+    EXPECT_EQ(lattice_sync_v2_get_scope_status(db, "room:alpha", &st), LATTICE_OK);
+    EXPECT_EQ(st.state, LATTICE_SCOPE_SUBSCRIBING);
+    EXPECT_EQ(st.watermark_seq, 0u);
+
+    const char* unsub[] = {"room:beta"};
+    EXPECT_EQ(lattice_sync_v2_unsubscribe(db, unsub, 1), LATTICE_OK);
+    lattice_scope_status_init(&st);
+    EXPECT_EQ(lattice_sync_v2_get_scope_status(db, "room:beta", &st), LATTICE_OK);
+    EXPECT_EQ(st.state, LATTICE_SCOPE_UNSUBSCRIBED);
+
+    EXPECT_EQ(lattice_evict_scope(db, "room:alpha"), LATTICE_OK);
+    lattice_scope_status_init(&st);
+    EXPECT_EQ(lattice_sync_v2_get_scope_status(db, "room:alpha", &st), LATTICE_OK);
+    EXPECT_EQ(st.watermark_seq, 0u);
+    EXPECT_EQ(st.state, LATTICE_SCOPE_UNSUBSCRIBED);
+
+    // Reject uninitialized struct_size on options and ephemeral delta
+    lattice_sync_v2_options_t bad_opts;
+    std::memset(&bad_opts, 0, sizeof(bad_opts));
+    EXPECT_EQ(lattice_db_enable_sync_v2(db, &bad_opts), LATTICE_ERROR_INVALID_ARGUMENT);
+
+    lattice_ephemeral_delta_t bad_delta;
+    std::memset(&bad_delta, 0, sizeof(bad_delta));
+    EXPECT_EQ(lattice_sync_v2_send_ephemeral(db, &bad_delta), LATTICE_ERROR_INVALID_ARGUMENT);
+
+    // Ephemeral observer registration + clean destroy callback on removal
+    bool destroyed = false;
+    uint64_t tok = lattice_sync_v2_observe_ephemeral(
+        db,
+        &destroyed,
+        [](void*, const lattice_ephemeral_delta_t*) {},
+        [](void* ctx) { *static_cast<bool*>(ctx) = true; });
+    EXPECT_NE(tok, 0u);
+    lattice_sync_v2_remove_ephemeral_observer(db, tok);
+    EXPECT_TRUE(destroyed);
+
+    lattice_db_close(db);
+    lattice_db_release(db);
+}
+
+TEST(CAPISyncV2, EnableSyncV2EphemeralSidebandAndAuthRefreshOverMockWs) {
+    struct SyncV2MockWs {
+        lattice_websocket_client_t* client = nullptr;
+        lattice_websocket_state_t state = LATTICE_WS_CLOSED;
+        std::vector<std::vector<uint8_t>> sent_frames;
+    };
+
+    SyncV2MockWs ws_ctx;
+    lattice_network_factory_t* factory = lattice_network_factory_create(
+        &ws_ctx,
+        [](void* ud) -> lattice_websocket_client_t* {
+            auto* ctx = static_cast<SyncV2MockWs*>(ud);
+            ctx->client = lattice_websocket_client_create(
+                ctx,
+                [](void* u, const char*, const char*) {
+                    auto* c = static_cast<SyncV2MockWs*>(u);
+                    c->state = LATTICE_WS_OPEN;
+                    lattice_websocket_client_trigger_on_open(c->client);
+                },
+                [](void* u) {
+                    auto* c = static_cast<SyncV2MockWs*>(u);
+                    c->state = LATTICE_WS_CLOSED;
+                },
+                [](void* u) -> lattice_websocket_state_t {
+                    return static_cast<SyncV2MockWs*>(u)->state;
+                },
+                [](void* u, lattice_websocket_msg_type_t, const uint8_t* data, size_t size) {
+                    auto* c = static_cast<SyncV2MockWs*>(u);
+                    c->sent_frames.emplace_back(data, data + size);
+                });
+            return ctx->client;
+        },
+        nullptr);
+    ASSERT_NE(factory, nullptr);
+    lattice_set_network_factory(factory);
+
+    PersonSchema schema;
+    lattice_db_t* db = lattice_db_create_with_schemas(nullptr, &schema.schema, 1);
+    ASSERT_NE(db, nullptr);
+
+    struct EphemCapture {
+        std::string scope;
+        uint64_t seq = 0;
+        std::vector<uint8_t> payload;
+    } capture;
+
+    uint64_t obs_tok = lattice_sync_v2_observe_ephemeral(
+        db,
+        &capture,
+        [](void* ctx, const lattice_ephemeral_delta_t* delta) {
+            auto* c = static_cast<EphemCapture*>(ctx);
+            c->scope = delta->scope_key ? delta->scope_key : "";
+            c->seq = delta->seq;
+            c->payload.assign(delta->payload, delta->payload + delta->payload_size);
+        },
+        nullptr);
+    ASSERT_NE(obs_tok, 0u);
+
+    lattice_sync_v2_options_t opts;
+    lattice_sync_v2_options_init(&opts);
+    opts.wss_endpoint = "wss://sync.example.com/sync/v2";
+    opts.auth_mode = LATTICE_SYNC_V2_AUTH_BEARER;
+    opts.auth_token = "tok_capi_1";
+    opts.client_id = "capi-test-client";
+    ASSERT_EQ(lattice_db_enable_sync_v2(db, &opts), LATTICE_OK) << lattice_last_error();
+
+    // HELLO (0x01) sent on open
+    ASSERT_EQ(ws_ctx.sent_frames.size(), 1u);
+    EXPECT_EQ(ws_ctx.sent_frames[0][0], 0x4Cu);
+    EXPECT_EQ(ws_ctx.sent_frames[0][2], 0x01u);
+
+    // Server responds with minimal valid HELLO_ACK (0x81):
+    // header [4c 22 81 01] + server_hlc(8) + server_actor(4) + flags(06) + max_frame(80 80 80 02) + table_count(00)
+    const uint8_t hello_ack[] = {
+        0x4c, 0x22, 0x81, 0x01,
+        0x01, 0x00, 0x00, 0x7c, 0x29, 0x1f, 0x94, 0x01,
+        0x11, 0x22, 0x33, 0x44,
+        0x06,
+        0x80, 0x80, 0x80, 0x02,
+        0x00,
+    };
+    lattice_websocket_client_trigger_on_message(ws_ctx.client, LATTICE_WS_MSG_BINARY, hello_ack, sizeof(hello_ack));
+
+    // Send EPHEMERAL_DELTA (0x07) via CAPI 1.3.0
+    const uint8_t chunk[] = {'h', 'i'};
+    lattice_ephemeral_delta_t delta;
+    lattice_ephemeral_delta_init(&delta);
+    delta.scope_key = "room:42";
+    delta.stream_id[0] = 0xAA;
+    delta.seq = 9;
+    delta.payload = chunk;
+    delta.payload_size = sizeof(chunk);
+    ASSERT_EQ(lattice_sync_v2_send_ephemeral(db, &delta), LATTICE_OK) << lattice_last_error();
+    ASSERT_GE(ws_ctx.sent_frames.size(), 2u);
+    EXPECT_EQ(ws_ctx.sent_frames.back()[2], 0x07u);
+
+    // Feed inbound EPHEMERAL_DELTA golden frame -> fires CAPI observer!
+    const uint8_t inbound_ephem[] = {
+        0x4c, 0x22, 0x07, 0x00,
+        0x07, 'r', 'o', 'o', 'm', ':', '4', '2',
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 'o', 'k',
+    };
+    lattice_websocket_client_trigger_on_message(ws_ctx.client, LATTICE_WS_MSG_BINARY, inbound_ephem, sizeof(inbound_ephem));
+    EXPECT_EQ(capture.scope, "room:42");
+    EXPECT_EQ(capture.seq, 5u);
+    EXPECT_EQ(capture.payload, (std::vector<uint8_t>{'o', 'k'}));
+
+    // Rotate credentials in-place -> sends AUTH_REFRESH (0x02)
+    ASSERT_EQ(lattice_sync_v2_refresh_auth(db, LATTICE_SYNC_V2_AUTH_BEARER, "tok_capi_2"), LATTICE_OK);
+    EXPECT_EQ(ws_ctx.sent_frames.back()[2], 0x02u);
+
+    ASSERT_EQ(lattice_db_disable_sync_v2(db), LATTICE_OK);
+    lattice_sync_v2_remove_ephemeral_observer(db, obs_tok);
+    lattice_db_close(db);
+    lattice_db_release(db);
+    lattice_set_network_factory(nullptr);
+    lattice_network_factory_release(factory);
 }

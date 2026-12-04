@@ -28,6 +28,9 @@ _Static_assert(sizeof(lattice_unique_constraint_t) == 32, "Frozen v1 lattice_uni
 _Static_assert(sizeof(lattice_schema_t) == 24, "Frozen v1 lattice_schema_t size changed");
 _Static_assert(sizeof(lattice_knn_result_t) == 16, "Frozen v1 lattice_knn_result_t size changed");
 #endif
+_Static_assert(offsetof(lattice_sync_v2_options_t, struct_size) == 0, "CAPI 1.3.0 struct_size must be first");
+_Static_assert(offsetof(lattice_ephemeral_delta_t, struct_size) == 0, "CAPI 1.3.0 struct_size must be first");
+_Static_assert(offsetof(lattice_scope_status_t, struct_size) == 0, "CAPI 1.3.0 struct_size must be first");
 
 int lattice_capi_header_compiles_as_c11(void) {
     // Touch representative public surface so the compiler fully type-checks
@@ -42,6 +45,9 @@ int lattice_capi_header_compiles_as_c11(void) {
     lattice_union_descriptor_t udesc = {0};
     lattice_property_ext_t prop_ext = {0};
     lattice_schema_ext_t schema_ext = {0};
+    lattice_sync_v2_options_t v2_opts = {0};
+    lattice_ephemeral_delta_t ephem = {0};
+    lattice_scope_status_t scope_st = {0};
 
     lattice_status_t status = LATTICE_OK;
     lattice_column_type_t col = LATTICE_TYPE_BLOB;
@@ -50,6 +56,8 @@ int lattice_capi_header_compiles_as_c11(void) {
     lattice_websocket_state_t ws_state = LATTICE_WS_CLOSED;
     lattice_websocket_msg_type_t ws_msg = LATTICE_WS_MSG_BINARY;
     lattice_sync_once_result_t sync_res = LATTICE_SYNC_ONCE_COMPLETED;
+    lattice_sync_v2_auth_mode_t v2_auth = LATTICE_SYNC_V2_AUTH_TRANSPORT_MANAGED;
+    lattice_scope_state_t sc_state = LATTICE_SCOPE_ACTIVE;
 
     lattice_invoke_fn invoke = 0;
     lattice_table_observer_fn table_obs = 0;
@@ -60,6 +68,7 @@ int lattice_capi_header_compiles_as_c11(void) {
     lattice_ws_on_message_fn on_message = 0;
     lattice_ws_configure_pin_fn cfg_pin = 0;
     lattice_ws_on_destroy_fn on_destroy = 0;
+    lattice_ephemeral_delta_fn on_ephem = 0;
 
     lattice_db_t* db = 0;
     lattice_object_t* obj = 0;
@@ -70,13 +79,15 @@ int lattice_capi_header_compiles_as_c11(void) {
     lattice_websocket_client_t* ws = 0;
     lattice_network_factory_t* factory = 0;
     lattice_sync_cancellation_t* sync_cancel = 0;
+    lattice_scoped_t* scoped = 0;
 
     (void)prop; (void)constraint; (void)schema; (void)col; (void)kind;
     (void)ucv; (void)uc; (void)udesc; (void)prop_ext; (void)schema_ext;
+    (void)v2_opts; (void)ephem; (void)scope_st; (void)v2_auth; (void)sc_state;
     (void)metric; (void)ws_state; (void)ws_msg; (void)db; (void)obj;
     (void)results; (void)list; (void)uval; (void)sched; (void)ws; (void)factory;
-    (void)migration_v2; (void)cfg_pin; (void)on_destroy;
-    (void)sync_res; (void)sync_cancel;
+    (void)migration_v2; (void)cfg_pin; (void)on_destroy; (void)on_ephem;
+    (void)sync_res; (void)sync_cancel; (void)scoped;
 
     int ok = (status == 0)
         && (LATTICE_ERROR_DATABASE == -4)

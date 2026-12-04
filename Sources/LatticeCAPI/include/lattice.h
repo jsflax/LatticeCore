@@ -34,6 +34,7 @@ typedef struct lattice_results lattice_results_t;
 typedef struct lattice_link_list lattice_link_list_t;
 typedef struct lattice_union_value lattice_union_value_t;
 typedef struct lattice_sync_cancellation lattice_sync_cancellation_t;
+typedef struct lattice_scoped lattice_scoped_t;
 
 // =============================================================================
 // Versioning & Introspection
@@ -42,7 +43,7 @@ typedef struct lattice_sync_cancellation lattice_sync_cancellation_t;
 // The C ABI compatibility version is independent of the LatticeCore package version.
 // The surface becomes additive-only at 1.0 (see docs/CAPI-STABILITY.md).
 #define LATTICE_CAPI_VERSION_MAJOR 1
-#define LATTICE_CAPI_VERSION_MINOR 2
+#define LATTICE_CAPI_VERSION_MINOR 3
 #define LATTICE_CAPI_VERSION_PATCH 0
 
 // Single-integer encoding: MAJOR*1000000 + MINOR*1000 + PATCH (sqlite-style).
@@ -51,7 +52,7 @@ typedef struct lattice_sync_cancellation lattice_sync_cancellation_t;
      LATTICE_CAPI_VERSION_MINOR * 1000 + \
      LATTICE_CAPI_VERSION_PATCH)
 
-#define LATTICE_CAPI_VERSION_STRING "1.2.0"
+#define LATTICE_CAPI_VERSION_STRING "1.3.0"
 
 // Runtime version of the linked library (compare against LATTICE_CAPI_VERSION
 // to detect header/library skew).
@@ -1257,6 +1258,160 @@ LATTICE_EXPORT lattice_status_t lattice_db_resume_background_sync(lattice_db_t* 
 
 // Request cancellation of the currently active background sync generation on `db` (returns true if active).
 LATTICE_EXPORT bool lattice_db_cancel_background_sync(lattice_db_t* db);
+
+// =============================================================================
+// ScopedLattice & Binary Sync v2 (4.0.0 / CAPI 1.3.0)
+// =============================================================================
+//
+// Additive C11 surface for flattened single-store ScopedLattice views, dynamic
+// scope subscription/eviction, binary `lattice.sync.v2` session control, and
+// unlogged ephemeral sideband streaming (20 Hz LLM token deltas).
+//
+// All new pointer-structs carry `size_t struct_size` as their first member
+// (docs/CAPI-STABILITY.md rule 3); always initialize them with the matching
+// `_init()` helper.
+
+// Sync v2 authentication mode (matches wire_v2::auth_mode).
+typedef enum {
+    LATTICE_SYNC_V2_AUTH_BEARER = 0,
+    LATTICE_SYNC_V2_AUTH_TRANSPORT_MANAGED = 1,
+} lattice_sync_v2_auth_mode_t;
+
+// Per-scope subscription state persisted in `_lattice_scopes.state`.
+typedef enum {
+    LATTICE_SCOPE_UNSUBSCRIBED = 0,
+    LATTICE_SCOPE_SUBSCRIBING = 1,
+    LATTICE_SCOPE_ACTIVE = 2,
+    LATTICE_SCOPE_BOOTSTRAPPING = 3,
+    LATTICE_SCOPE_DENIED = 4,
+} lattice_scope_state_t;
+
+// Configuration for enabling Sync v2 on an open database handle.
+typedef struct {
+    size_t struct_size;                           // set by lattice_sync_v2_options_init()
+    const char* wss_endpoint;                     // WebSocket URL (e.g. "wss://.../sync/v2")
+    int32_t auth_mode;                            // lattice_sync_v2_auth_mode_t (default bearer)
+    const char* auth_token;                       // Bearer token (NULL/empty when transport_managed)
+    const char* client_id;                        // Stable client/device identifier
+    uint32_t actor_hash;                          // 0 = derive FNV-1a from client_id
+    const uint8_t* schema_digest;                 // Optional schema digest bytes
+    size_t schema_digest_size;                    // Byte length of schema_digest
+    const char* pinned_server_certificate_sha256; // Optional lowercase 64-hex leaf cert pin
+    uint32_t max_frame_bytes;                     // 0 = default (4 MiB)
+    bool enable_zstd;                             // false by default
+    bool enable_intern;                           // true by default
+    bool auto_reconnect;                          // true by default
+} lattice_sync_v2_options_t;
+
+// Unlogged ephemeral delta payload (20 Hz LLM token / stdout streaming).
+typedef struct {
+    size_t struct_size;                           // set by lattice_ephemeral_delta_init()
+    const char* scope_key;                        // Scope identifier (NUL-terminated)
+    uint8_t stream_id[16];                        // Raw 16-byte RFC 4122 UUID
+    uint64_t seq;                                 // Monotonic per-stream sequence number
+    const uint8_t* payload;                       // Raw payload bytes
+    size_t payload_size;                          // Byte length of payload
+} lattice_ephemeral_delta_t;
+
+// Snapshot of a single scope's local Sync v2 status.
+typedef struct {
+    size_t struct_size;                           // set by lattice_scope_status_init()
+    uint64_t watermark_seq;                       // Highest contiguous applied server scope_seq
+    int32_t state;                                // lattice_scope_state_t
+    bool pinned;                                  // True if exempt from cold-scope LRU eviction
+} lattice_scope_status_t;
+
+// Callback invoked when an inbound EPHEMERAL_DELTA arrives on the Sync v2 transport.
+// `delta` and its pointers are valid only for the duration of the callback.
+typedef void (*lattice_ephemeral_delta_fn)(
+    void* context,
+    const lattice_ephemeral_delta_t* delta
+);
+
+// Struct initializers (no-op on NULL).
+LATTICE_EXPORT void lattice_sync_v2_options_init(lattice_sync_v2_options_t* options);
+LATTICE_EXPORT void lattice_ephemeral_delta_init(lattice_ephemeral_delta_t* delta);
+LATTICE_EXPORT void lattice_scope_status_init(lattice_scope_status_t* status);
+
+// Create a lightweight ScopedLattice view bound to `scope_key` (retains `db`).
+// Caller must release with `lattice_scoped_release`. Returns NULL on error.
+LATTICE_EXPORT lattice_scoped_t* lattice_scoped_create(lattice_db_t* db, const char* scope_key);
+LATTICE_EXPORT void lattice_scoped_release(lattice_scoped_t* scoped);
+LATTICE_EXPORT const char* lattice_scoped_get_scope_key(const lattice_scoped_t* scoped);
+// Returns a retained handle to the underlying database; caller must release with lattice_db_release.
+LATTICE_EXPORT lattice_db_t* lattice_scoped_get_db(lattice_scoped_t* scoped);
+
+// Scoped query and count: automatically filters rows by `scopeKey = <scoped->scope_key>`
+// whenever the target table carries a `scopeKey` column.
+LATTICE_EXPORT lattice_results_t* lattice_scoped_query(
+    lattice_scoped_t* scoped,
+    const char* table_name,
+    const char* where_clause,
+    const char* order_by,
+    int64_t limit,
+    int64_t offset
+);
+LATTICE_EXPORT size_t lattice_scoped_count(
+    lattice_scoped_t* scoped,
+    const char* table_name,
+    const char* where_clause
+);
+
+// Attach and start (or stop and detach) the binary Sync v2 engine on `db`.
+// Uses the registered network factory (per-db or global) to obtain the WebSocket transport.
+LATTICE_EXPORT lattice_status_t lattice_db_enable_sync_v2(
+    lattice_db_t* db,
+    const lattice_sync_v2_options_t* options
+);
+LATTICE_EXPORT lattice_status_t lattice_db_disable_sync_v2(lattice_db_t* db);
+
+// Dynamically subscribe/unsubscribe one or more `scope_key`s on `db`.
+// Works both when Sync v2 is active (transmits SUBSCRIBE/UNSUBSCRIBE) and offline
+// (updates `_lattice_scopes` so subscriptions activate on connect).
+LATTICE_EXPORT lattice_status_t lattice_sync_v2_subscribe(
+    lattice_db_t* db,
+    const char* const* scope_keys,
+    size_t scope_count
+);
+LATTICE_EXPORT lattice_status_t lattice_sync_v2_unsubscribe(
+    lattice_db_t* db,
+    const char* const* scope_keys,
+    size_t scope_count
+);
+
+// Outbox-suppressed local eviction of a cold scope (`EVICT != DELETE`):
+// deletes local rows for `scope_key` across scoped tables, resets watermark to 0,
+// and unsubscribes if active without emitting upstream deletes.
+LATTICE_EXPORT lattice_status_t lattice_evict_scope(lattice_db_t* db, const char* scope_key);
+
+// Send an unlogged EPHEMERAL_DELTA frame over Sync v2 (zero SQLite / outbox writes).
+LATTICE_EXPORT lattice_status_t lattice_sync_v2_send_ephemeral(
+    lattice_db_t* db,
+    const lattice_ephemeral_delta_t* delta
+);
+
+// Observe inbound EPHEMERAL_DELTA frames (returns observer token, 0 on error).
+LATTICE_EXPORT uint64_t lattice_sync_v2_observe_ephemeral(
+    lattice_db_t* db,
+    void* context,
+    lattice_ephemeral_delta_fn callback,
+    void (*destroy)(void*)
+);
+LATTICE_EXPORT void lattice_sync_v2_remove_ephemeral_observer(lattice_db_t* db, uint64_t token);
+
+// Inspect persisted local watermark & state for `scope_key`.
+LATTICE_EXPORT lattice_status_t lattice_sync_v2_get_scope_status(
+    lattice_db_t* db,
+    const char* scope_key,
+    lattice_scope_status_t* out_status
+);
+
+// Rotate credentials in-place without dropping the Sync v2 WebSocket connection.
+LATTICE_EXPORT lattice_status_t lattice_sync_v2_refresh_auth(
+    lattice_db_t* db,
+    int32_t auth_mode,
+    const char* auth_token
+);
 
 #ifdef __cplusplus
 }

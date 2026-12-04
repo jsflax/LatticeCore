@@ -360,84 +360,145 @@ void dynamic_object::set_union(const std::string& name, const union_value& value
         const auto& union_desc = prop_it->second.union_desc;
         std::string existing_gid = managed_.get_string(name);
 
-        if (value.case_name.empty()) {
-            // Clearing the union (for optional fields)
+        // Resolve parent's current scopeKey so union rows and linked targets inherit it
+        std::string parent_scope = managed_.scope_key_.empty()
+            ? std::string(kDefaultScopeKey)
+            : managed_.scope_key_;
+        try {
+            auto srows = managed_.db_->query(
+                "SELECT scopeKey FROM " + managed_.table_name_ + " WHERE id = ? LIMIT 1",
+                {managed_.id_});
+            if (!srows.empty()) {
+                auto sit = srows[0].find("scopeKey");
+                if (sit != srows[0].end() && std::holds_alternative<std::string>(sit->second)) {
+                    parent_scope = std::get<std::string>(sit->second);
+                }
+            }
+        } catch (...) {}
+
+        const bool capture_v2 = lattice->is_sync_v2_capture_enabled();
+        const bool own_txn = capture_v2 && !managed_.db_->is_in_transaction();
+        if (own_txn) managed_.db_->begin_transaction();
+        try {
+            if (value.case_name.empty()) {
+                // Clearing the union (for optional fields)
+                if (!existing_gid.empty()) {
+                    managed_.db_->execute(
+                        "DELETE FROM " + union_table + " WHERE globalId = ?",
+                        {existing_gid});
+                    if (capture_v2) {
+                        lattice->capture_sync_v2_erase(union_table, existing_gid, parent_scope);
+                    }
+                    managed_.set_string(name, "");
+                }
+                if (own_txn) managed_.db_->commit();
+                return;
+            }
+
+            // Persist any unmanaged linked objects embedded in the union payload into parent_scope
+            union_value effective_value = value;
+            for (const auto& [field_key, link_obj] : effective_value.link_refs()) {
+                if (link_obj && !link_obj->lattice) {
+                    lattice->add_in_scope(*link_obj, parent_scope);
+                }
+                if (link_obj && link_obj->lattice) {
+                    effective_value.set_string(field_key, link_obj->managed_.global_id());
+                }
+            }
+
+            // Build col_name ↔ field_key mapping from the descriptor
+            struct col_info { std::string case_name; std::string col_name; std::string field_key; };
+            std::vector<col_info> all_cols;
+            for (const auto& c : union_desc.cases) {
+                if (c.values.empty()) continue;
+                if (c.values.size() == 1 && c.values[0].param_name.empty()) {
+                    all_cols.push_back({c.case_name, c.case_name, "_0"});
+                } else {
+                    for (size_t vi = 0; vi < c.values.size(); ++vi) {
+                        const auto& v = c.values[vi];
+                        std::string key = v.param_name.empty()
+                            ? ("_" + std::to_string(vi)) : v.param_name;
+                        all_cols.push_back({c.case_name, c.case_name + "__" + key, key});
+                    }
+                }
+            }
+
+            std::vector<std::pair<std::string, column_value_t>> captured_fields;
             if (!existing_gid.empty()) {
-                managed_.db_->execute(
-                    "DELETE FROM " + union_table + " WHERE globalId = ?",
-                    {existing_gid});
-                managed_.set_string(name, "");
-            }
-            return;
-        }
+                // UPDATE existing union row — only set values for the active case, NULL others
+                std::string sql = "UPDATE " + union_table + " SET \"case\" = ?";
+                std::vector<column_value_t> params;
+                params.push_back(effective_value.case_name);
 
-        // Build col_name ↔ field_key mapping from the descriptor
-        struct col_info { std::string case_name; std::string col_name; std::string field_key; };
-        std::vector<col_info> all_cols;
-        for (const auto& c : union_desc.cases) {
-            if (c.values.empty()) continue;
-            if (c.values.size() == 1 && c.values[0].param_name.empty()) {
-                all_cols.push_back({c.case_name, c.case_name, "_0"});
+                for (const auto& ci : all_cols) {
+                    sql += ", " + ci.col_name + " = ?";
+                    if (ci.case_name == effective_value.case_name && effective_value.has_field(ci.field_key)) {
+                        auto val = effective_value.field_as_column_value(ci.field_key);
+                        captured_fields.emplace_back(ci.col_name, val);
+                        params.push_back(std::move(val));
+                    } else {
+                        params.push_back(nullptr);
+                    }
+                }
+                sql += " WHERE globalId = ?";
+                params.push_back(existing_gid);
+                managed_.db_->execute(sql, params);
+
+                if (capture_v2) {
+                    lattice->capture_sync_v2_union_upsert(
+                        union_table, existing_gid, effective_value.case_name, captured_fields, parent_scope);
+                }
             } else {
-                for (size_t vi = 0; vi < c.values.size(); ++vi) {
-                    const auto& v = c.values[vi];
-                    std::string key = v.param_name.empty()
-                        ? ("_" + std::to_string(vi)) : v.param_name;
-                    all_cols.push_back({c.case_name, c.case_name + "__" + key, key});
+                // INSERT new union row
+                auto gid_rows = managed_.db_->query(
+                    "SELECT lower(hex(randomblob(4))) || '-' || "
+                    "lower(hex(randomblob(2))) || '-' || "
+                    "'4' || substr(lower(hex(randomblob(2))),2) || '-' || "
+                    "substr('89ab', 1 + (abs(random()) % 4), 1) || "
+                    "substr(lower(hex(randomblob(2))),2) || '-' || "
+                    "lower(hex(randomblob(6))) AS gid");
+                std::string new_gid = std::get<std::string>(gid_rows[0].at("gid"));
+
+                const bool has_scope_col = managed_.db_->get_table_info(union_table).count("scopeKey") > 0;
+                std::string cols = has_scope_col ? "globalId, scopeKey, \"case\"" : "globalId, \"case\"";
+                std::string placeholders = has_scope_col ? "?, ?, ?" : "?, ?";
+                std::vector<column_value_t> params;
+                params.push_back(new_gid);
+                if (has_scope_col) {
+                    params.push_back(parent_scope);
                 }
-            }
-        }
+                params.push_back(effective_value.case_name);
 
-        if (!existing_gid.empty()) {
-            // UPDATE existing union row — only set values for the active case, NULL others
-            std::string sql = "UPDATE " + union_table + " SET \"case\" = ?";
-            std::vector<column_value_t> params;
-            params.push_back(value.case_name);
-
-            for (const auto& ci : all_cols) {
-                sql += ", " + ci.col_name + " = ?";
-                if (ci.case_name == value.case_name && value.has_field(ci.field_key)) {
-                    params.push_back(value.field_as_column_value(ci.field_key));
-                } else {
-                    params.push_back(nullptr);
+                for (const auto& ci : all_cols) {
+                    cols += ", " + ci.col_name;
+                    placeholders += ", ?";
+                    if (ci.case_name == effective_value.case_name && effective_value.has_field(ci.field_key)) {
+                        auto val = effective_value.field_as_column_value(ci.field_key);
+                        captured_fields.emplace_back(ci.col_name, val);
+                        params.push_back(std::move(val));
+                    } else {
+                        params.push_back(nullptr);
+                    }
                 }
-            }
-            sql += " WHERE globalId = ?";
-            params.push_back(existing_gid);
-            managed_.db_->execute(sql, params);
-        } else {
-            // INSERT new union row
-            auto gid_rows = managed_.db_->query(
-                "SELECT lower(hex(randomblob(4))) || '-' || "
-                "lower(hex(randomblob(2))) || '-' || "
-                "'4' || substr(lower(hex(randomblob(2))),2) || '-' || "
-                "substr('89ab', 1 + (abs(random()) % 4), 1) || "
-                "substr(lower(hex(randomblob(2))),2) || '-' || "
-                "lower(hex(randomblob(6))) AS gid");
-            std::string new_gid = std::get<std::string>(gid_rows[0].at("gid"));
 
-            std::string cols = "globalId, \"case\"";
-            std::string placeholders = "?, ?";
-            std::vector<column_value_t> params;
-            params.push_back(new_gid);
-            params.push_back(value.case_name);
+                managed_.db_->execute(
+                    "INSERT INTO " + union_table + " (" + cols + ") VALUES (" + placeholders + ")",
+                    params);
 
-            for (const auto& ci : all_cols) {
-                cols += ", " + ci.col_name;
-                placeholders += ", ?";
-                if (ci.case_name == value.case_name && value.has_field(ci.field_key)) {
-                    params.push_back(value.field_as_column_value(ci.field_key));
-                } else {
-                    params.push_back(nullptr);
+                if (capture_v2) {
+                    lattice->capture_sync_v2_union_upsert(
+                        union_table, new_gid, effective_value.case_name, captured_fields, parent_scope);
                 }
+
+                // Update parent FK to point to the new union row's globalId
+                managed_.set_string(name, new_gid);
             }
-
-            managed_.db_->execute(
-                "INSERT INTO " + union_table + " (" + cols + ") VALUES (" + placeholders + ")",
-                params);
-
-            // Update parent FK to point to the new union row's globalId
-            managed_.set_string(name, new_gid);
+            if (own_txn) managed_.db_->commit();
+        } catch (...) {
+            if (own_txn && managed_.db_->is_in_transaction()) {
+                try { managed_.db_->rollback(); } catch (...) {}
+            }
+            throw;
         }
     } else {
         // Unmanaged: store in local map

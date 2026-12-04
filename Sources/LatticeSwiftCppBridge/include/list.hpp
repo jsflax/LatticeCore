@@ -137,6 +137,7 @@ struct link_list {
     // Modifiers
     void push_back(const dynamic_object_ref& obj);
     void push_back(const swift_dynamic_object& obj);
+    void move(size_t from_idx, size_t to_idx);
     void erase(size_t idx);
     void clear();
 
@@ -295,6 +296,10 @@ public:
 
     void push_back(const swift_dynamic_object& obj) const {
         sealed([&] { impl_->push_back(obj); });
+    }
+
+    void move(size_t from_idx, size_t to_idx) const SWIFT_NAME(move(from:to:)) {
+        sealed([&] { impl_->move(from_idx, to_idx); });
     }
 
     void erase(size_t idx) const {

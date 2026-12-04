@@ -9,12 +9,14 @@
 #include "wire_v2.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -22,6 +24,8 @@
 namespace lattice {
 
 class lattice_db;
+class synchronizer_v2;
+struct sync_v2_capture_bridge;
 
 // ============================================================================
 // Sync v2 Schema & Intern Mapping
@@ -50,6 +54,9 @@ struct sync_v2_table_schema {
 /// Maps table/column names <-> deterministic local IDs and session server IDs.
 class schema_intern_map {
 public:
+    /// Reserved protocol col_id for the system `scopeKey` column (`0 <-> 0`).
+    static constexpr uint64_t kScopeKeyColId = 0;
+
     schema_intern_map() = default;
     explicit schema_intern_map(std::vector<sync_v2_table_schema> tables);
 
@@ -332,8 +339,8 @@ public:
     bool refresh_auth(wire_v2::auth_mode mode, const std::string& auth_token);
 
     // Accessors
-    hlc_clock& clock() noexcept { return clock_; }
-    const hlc_clock& clock() const noexcept { return clock_; }
+    hlc_clock& clock() noexcept { return *clock_; }
+    const hlc_clock& clock() const noexcept { return *clock_; }
     const schema_intern_map& schema() const noexcept { return schema_; }
 
     // Event handlers
@@ -388,7 +395,8 @@ private:
     schema_intern_map schema_;
     sync_v2_config config_;
     std::unique_ptr<sync_transport> transport_;
-    hlc_clock clock_;
+    std::shared_ptr<hlc_clock> clock_;
+    std::shared_ptr<sync_v2_capture_bridge> capture_bridge_;
 
     std::atomic<sync_v2_state> state_{sync_v2_state::disconnected};
     std::atomic<uint8_t> req_id_seq_{0};

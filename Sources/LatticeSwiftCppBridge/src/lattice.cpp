@@ -246,36 +246,47 @@ void swift_lattice::add_in_scope(dynamic_object &obj, const std::string& scope_k
     auto upsert_cols = get_upsert_columns(table_name);
     materialize_link_shadow_conflict_cols(unmanaged_obj, upsert_cols);
 
-    // Add with optional conflict columns for upsert
-    const managed<swift_dynamic_object> object = lattice_db::add(
-        std::move(unmanaged_obj), unmanaged_obj.instance_schema(), upsert_cols, "", effective_scope);
+    // Add with optional conflict columns for upsert (wrapped in one transaction
+    // when Sync v2 capture is active so parent + links/lists/geo/unions batch into ONE outbox tx)
+    const bool own_txn = is_sync_v2_capture_enabled() && !db().is_in_transaction();
+    if (own_txn) db().begin_transaction();
+    try {
+        const managed<swift_dynamic_object> object = lattice_db::add(
+            std::move(unmanaged_obj), unmanaged_obj.instance_schema(), upsert_cols, "", effective_scope);
 
-    for (auto& [name, link] : unmanaged_obj.link_values) {
-        if (!link->lattice) {
-            add_in_scope(*link, effective_scope);
-        }
-        managed<swift_dynamic_object*> link_field = object.get_managed_field<swift_dynamic_object*>(name);
-        link_field = link->managed_.as_link();
-    }
-    for (auto& [name, list] : unmanaged_obj.list_values) {
-        auto link_list_field = object.get_managed_field<std::vector<swift_dynamic_object*>>(name);
-        for (auto& obj_ptr : list->unmanaged_) {
-            if (!obj_ptr->lattice) {
-                add_in_scope(*obj_ptr, effective_scope);
+        for (auto& [name, link] : unmanaged_obj.link_values) {
+            if (!link->lattice) {
+                add_in_scope(*link, effective_scope);
             }
-            link_list_field.push_back(&obj_ptr->managed_);
+            managed<swift_dynamic_object*> link_field = object.get_managed_field<swift_dynamic_object*>(name);
+            link_field = link->managed_.as_link();
         }
-    }
-    // Handle geo_bounds lists
-    for (auto& [name, bounds_list] : unmanaged_obj.geo_bounds_lists) {
-        auto geo_list_field = object.get_managed_field<std::vector<geo_bounds>>(name);
-        for (const auto& bounds : bounds_list) {
-            const_cast<managed<std::vector<geo_bounds>>&>(geo_list_field).push_back(bounds);
+        for (auto& [name, list] : unmanaged_obj.list_values) {
+            auto link_list_field = object.get_managed_field<std::vector<swift_dynamic_object*>>(name);
+            for (auto& obj_ptr : list->unmanaged_) {
+                if (!obj_ptr->lattice) {
+                    add_in_scope(*obj_ptr, effective_scope);
+                }
+                link_list_field.push_back(&obj_ptr->managed_);
+            }
         }
+        // Handle geo_bounds lists
+        for (auto& [name, bounds_list] : unmanaged_obj.geo_bounds_lists) {
+            auto geo_list_field = object.get_managed_field<std::vector<geo_bounds>>(name);
+            for (const auto& bounds : bounds_list) {
+                const_cast<managed<std::vector<geo_bounds>>&>(geo_list_field).push_back(bounds);
+            }
+        }
+        // Handle union values — insert union rows and update parent FK
+        persist_union_values(unmanaged_obj, table_name, object.id());
+        if (own_txn) db().commit();
+        obj.manage(object);
+    } catch (...) {
+        if (own_txn && db().is_in_transaction()) {
+            try { db().rollback(); } catch (...) {}
+        }
+        throw;
     }
-    // Handle union values — insert union rows and update parent FK
-    persist_union_values(unmanaged_obj, table_name, object.id());
-    obj.manage(object);
 }
 
 void swift_lattice::add_preserving_global_id(dynamic_object &obj, const std::string& preserved_global_id) {
@@ -301,35 +312,45 @@ void swift_lattice::add_preserving_global_id_in_scope(dynamic_object &obj,
     materialize_link_shadow_conflict_cols(unmanaged_obj, upsert_cols);
 
     // Add with optional conflict columns for upsert, preserving globalId and scopeKey
-    const managed<swift_dynamic_object> object = lattice_db::add(
-        std::move(unmanaged_obj), unmanaged_obj.instance_schema(), upsert_cols, preserved_global_id, effective_scope);
+    const bool own_txn = is_sync_v2_capture_enabled() && !db().is_in_transaction();
+    if (own_txn) db().begin_transaction();
+    try {
+        const managed<swift_dynamic_object> object = lattice_db::add(
+            std::move(unmanaged_obj), unmanaged_obj.instance_schema(), upsert_cols, preserved_global_id, effective_scope);
 
-    for (auto& [name, link] : unmanaged_obj.link_values) {
-        if (!link->lattice) {
-            add_in_scope(*link, effective_scope);
-        }
-        managed<swift_dynamic_object*> link_field = object.get_managed_field<swift_dynamic_object*>(name);
-        link_field = link->managed_.as_link();
-    }
-    for (auto& [name, list] : unmanaged_obj.list_values) {
-        auto link_list_field = object.get_managed_field<std::vector<swift_dynamic_object*>>(name);
-        for (auto& obj_ptr : list->unmanaged_) {
-            if (!obj_ptr->lattice) {
-                add_in_scope(*obj_ptr, effective_scope);
+        for (auto& [name, link] : unmanaged_obj.link_values) {
+            if (!link->lattice) {
+                add_in_scope(*link, effective_scope);
             }
-            link_list_field.push_back(&obj_ptr->managed_);
+            managed<swift_dynamic_object*> link_field = object.get_managed_field<swift_dynamic_object*>(name);
+            link_field = link->managed_.as_link();
         }
-    }
-    // Handle geo_bounds lists
-    for (auto& [name, bounds_list] : unmanaged_obj.geo_bounds_lists) {
-        auto geo_list_field = object.get_managed_field<std::vector<geo_bounds>>(name);
-        for (const auto& bounds : bounds_list) {
-            const_cast<managed<std::vector<geo_bounds>>&>(geo_list_field).push_back(bounds);
+        for (auto& [name, list] : unmanaged_obj.list_values) {
+            auto link_list_field = object.get_managed_field<std::vector<swift_dynamic_object*>>(name);
+            for (auto& obj_ptr : list->unmanaged_) {
+                if (!obj_ptr->lattice) {
+                    add_in_scope(*obj_ptr, effective_scope);
+                }
+                link_list_field.push_back(&obj_ptr->managed_);
+            }
         }
+        // Handle geo_bounds lists
+        for (auto& [name, bounds_list] : unmanaged_obj.geo_bounds_lists) {
+            auto geo_list_field = object.get_managed_field<std::vector<geo_bounds>>(name);
+            for (const auto& bounds : bounds_list) {
+                const_cast<managed<std::vector<geo_bounds>>&>(geo_list_field).push_back(bounds);
+            }
+        }
+        // Handle union values
+        persist_union_values(unmanaged_obj, table_name, object.id());
+        if (own_txn) db().commit();
+        obj.manage(object);
+    } catch (...) {
+        if (own_txn && db().is_in_transaction()) {
+            try { db().rollback(); } catch (...) {}
+        }
+        throw;
     }
-    // Handle union values
-    persist_union_values(unmanaged_obj, table_name, object.id());
-    obj.manage(object);
 }
 
 void swift_lattice::add_bulk(DynamicObjectRefPtrVector& objects) {
@@ -354,18 +375,28 @@ void swift_lattice::add_bulk_in_scope(DynamicObjectRefPtrVector& objects, const 
     std::vector<swift_dynamic_object> v;
     v.reserve(objects.size());
     for (auto& o : objects) { v.push_back(LATTICE_DEREF_REF(o).impl_->unmanaged_); }
-    auto managed_vector = lattice_db::add_bulk_with_schema(std::move(v), schema, upsert_cols, effective_scope);
-    for (size_t i = 0; i < managed_vector.size(); i++) {
-        auto unmanaged_obj = v[i];
-        LATTICE_DEREF_REF(objects[i]).impl_->manage(managed_vector[i]);
-        for (auto& [name, link] : unmanaged_obj.link_values) {
-            if (!link->lattice) {
-                add_in_scope(*link, effective_scope);
-            }
+    const bool own_txn = is_sync_v2_capture_enabled() && !db().is_in_transaction();
+    if (own_txn) db().begin_transaction();
+    try {
+        auto managed_vector = lattice_db::add_bulk_with_schema(std::move(v), schema, upsert_cols, effective_scope);
+        for (size_t i = 0; i < managed_vector.size(); i++) {
+            auto unmanaged_obj = v[i];
+            LATTICE_DEREF_REF(objects[i]).impl_->manage(managed_vector[i]);
+            for (auto& [name, link] : unmanaged_obj.link_values) {
+                if (!link->lattice) {
+                    add_in_scope(*link, effective_scope);
+                }
 
-            managed<swift_dynamic_object*> link_field = LATTICE_DEREF_REF(objects[i]).impl_->managed_.get_managed_field<swift_dynamic_object*>(name);
-            link_field = link->managed_.as_link();
+                managed<swift_dynamic_object*> link_field = LATTICE_DEREF_REF(objects[i]).impl_->managed_.get_managed_field<swift_dynamic_object*>(name);
+                link_field = link->managed_.as_link();
+            }
         }
+        if (own_txn) db().commit();
+    } catch (...) {
+        if (own_txn && db().is_in_transaction()) {
+            try { db().rollback(); } catch (...) {}
+        }
+        throw;
     }
 }
 
@@ -394,18 +425,28 @@ void swift_lattice::add_bulk(std::vector<dynamic_object*>& objects) {
         }
         v.push_back(o->unmanaged_);
     }
-    auto managed_vector = lattice_db::add_bulk_with_schema(std::move(v), schema, upsert_cols);
-    for (size_t i = 0; i < managed_vector.size(); i++) {
-        auto unmanaged_obj = v[i];
-        objects[i]->manage(managed_vector[i]);
-        for (auto& [name, link] : unmanaged_obj.link_values) {
-            if (!link->lattice) {
-                add(*link);
-            }
+    const bool own_txn = is_sync_v2_capture_enabled() && !db().is_in_transaction();
+    if (own_txn) db().begin_transaction();
+    try {
+        auto managed_vector = lattice_db::add_bulk_with_schema(std::move(v), schema, upsert_cols);
+        for (size_t i = 0; i < managed_vector.size(); i++) {
+            auto unmanaged_obj = v[i];
+            objects[i]->manage(managed_vector[i]);
+            for (auto& [name, link] : unmanaged_obj.link_values) {
+                if (!link->lattice) {
+                    add(*link);
+                }
 
-            managed<swift_dynamic_object*> link_field = objects[i]->managed_.get_managed_field<swift_dynamic_object*>(name);
-            link_field = link->managed_.as_link();
+                managed<swift_dynamic_object*> link_field = objects[i]->managed_.get_managed_field<swift_dynamic_object*>(name);
+                link_field = link->managed_.as_link();
+            }
         }
+        if (own_txn) db().commit();
+    } catch (...) {
+        if (own_txn && db().is_in_transaction()) {
+            try { db().rollback(); } catch (...) {}
+        }
+        throw;
     }
 }
 
@@ -497,25 +538,48 @@ void swift_lattice::persist_union_values(swift_dynamic_object& unmanaged_obj,
         params.push_back(new_gid);
         params.push_back(parent_scope);
         params.push_back(uval_ptr->case_name);
+        std::vector<std::pair<std::string, column_value_t>> captured_fields;
 
         for (const auto& ci : all_cols) {
             cols += ", " + ci.col_name;
             placeholders += ", ?";
             if (ci.case_name == uval_ptr->case_name && uval_ptr->has_field(ci.field_key)) {
-                params.push_back(uval_ptr->field_as_column_value(ci.field_key));
+                auto val = uval_ptr->field_as_column_value(ci.field_key);
+                captured_fields.emplace_back(ci.col_name, val);
+                params.push_back(std::move(val));
             } else {
                 params.push_back(nullptr);
             }
         }
 
-        db().execute(
-            "INSERT INTO " + union_table + " (" + cols + ") VALUES (" + placeholders + ")",
-            params);
+        const bool capture_v2 = is_sync_v2_capture_enabled();
+        const bool own_txn = capture_v2 && !db().is_in_transaction();
+        if (own_txn) db().begin_transaction();
+        try {
+            db().execute(
+                "INSERT INTO " + union_table + " (" + cols + ") VALUES (" + placeholders + ")",
+                params);
 
-        // Update parent FK to the new union row's globalId
-        db().execute(
-            "UPDATE " + table_name + " SET " + name + " = ? WHERE id = ?",
-            {new_gid, parent_id});
+            if (capture_v2) {
+                capture_sync_v2_union_upsert(
+                    union_table, new_gid, uval_ptr->case_name, captured_fields, parent_scope);
+            }
+
+            // Update parent FK to the new union row's globalId
+            db().execute(
+                "UPDATE " + table_name + " SET " + name + " = ? WHERE id = ?",
+                {new_gid, parent_id});
+
+            if (capture_v2) {
+                capture_sync_v2_update_column(table_name, parent_id, name, new_gid);
+            }
+            if (own_txn) db().commit();
+        } catch (...) {
+            if (own_txn && db().is_in_transaction()) {
+                try { db().rollback(); } catch (...) {}
+            }
+            throw;
+        }
     }
 }
 
@@ -1733,9 +1797,36 @@ static void cascade_clean_union_tables(
                     ? c.case_name
                     : c.case_name + "__" + v.param_name;
                 try {
+                    const bool capture_v2 = self.is_sync_v2_capture_enabled();
+                    std::vector<std::pair<std::string, std::string>> deleted_unions;
+                    if (capture_v2) {
+                        const bool has_scope = self.db().get_table_info(union_table).count("scopeKey") > 0;
+                        const std::string sel = has_scope
+                            ? ("SELECT globalId, scopeKey FROM " + union_table + " WHERE \"" + col + "\" = ?")
+                            : ("SELECT globalId FROM " + union_table + " WHERE \"" + col + "\" = ?");
+                        auto urows = self.db().query(sel, {gid});
+                        for (const auto& r : urows) {
+                            std::string ugid;
+                            std::string usk = lattice::kDefaultScopeKey;
+                            if (auto it = r.find("globalId"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                                ugid = std::get<std::string>(it->second);
+                            }
+                            if (has_scope) {
+                                if (auto it = r.find("scopeKey"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                                    usk = std::get<std::string>(it->second);
+                                }
+                            }
+                            if (!ugid.empty()) deleted_unions.emplace_back(std::move(ugid), std::move(usk));
+                        }
+                    }
                     self.db().execute(
                         "DELETE FROM " + union_table + " WHERE \"" + col + "\" = ?",
                         {gid});
+                    if (capture_v2) {
+                        for (const auto& [ugid, usk] : deleted_unions) {
+                            self.capture_sync_v2_erase(union_table, ugid, usk);
+                        }
+                    }
                 } catch (...) {
                     // Column may not exist on older schemas — skip silently.
                 }
@@ -1749,9 +1840,19 @@ bool lattice::swift_lattice::remove(dynamic_object &&obj) {
     if (!obj.lattice) return false;
     auto gid = obj.managed_.global_id();
     auto table = obj.managed_.table_name();
-    lattice_db::remove(obj.managed_, table);
-    if (!gid.empty()) {
-        cascade_clean_union_tables(*this, union_schemas_, table, gid);
+    const bool own_txn = is_sync_v2_capture_enabled() && !db().is_in_transaction();
+    if (own_txn) db().begin_transaction();
+    try {
+        lattice_db::remove(obj.managed_, table);
+        if (!gid.empty()) {
+            cascade_clean_union_tables(*this, union_schemas_, table, gid);
+        }
+        if (own_txn) db().commit();
+    } catch (...) {
+        if (own_txn && db().is_in_transaction()) {
+            try { db().rollback(); } catch (...) {}
+        }
+        throw;
     }
     obj.lattice = nullptr;
     return true;
@@ -1764,9 +1865,19 @@ bool lattice::swift_lattice::remove(const dynamic_object_ref& obj) {
     const auto table_name = obj.impl_->managed_.table_name();
     const auto properties = obj.impl_->managed_.properties_;
     auto gid = obj.impl_->managed_.global_id();
-    lattice_db::remove(obj.impl_->managed_, obj.impl_->managed_.table_name());
-    if (!gid.empty()) {
-        cascade_clean_union_tables(*this, union_schemas_, table_name, gid);
+    const bool own_txn = is_sync_v2_capture_enabled() && !db().is_in_transaction();
+    if (own_txn) db().begin_transaction();
+    try {
+        lattice_db::remove(obj.impl_->managed_, obj.impl_->managed_.table_name());
+        if (!gid.empty()) {
+            cascade_clean_union_tables(*this, union_schemas_, table_name, gid);
+        }
+        if (own_txn) db().commit();
+    } catch (...) {
+        if (own_txn && db().is_in_transaction()) {
+            try { db().rollback(); } catch (...) {}
+        }
+        throw;
     }
     obj.impl_->lattice = nullptr;
     // Properly transition union from managed to unmanaged:
@@ -2138,6 +2249,7 @@ void clear_and_disconnect_sync_v2(std::shared_ptr<synchronizer_v2>& sync) noexce
     try { sync->set_on_ephemeral_delta(nullptr); } catch (...) {}
     try { sync->set_on_state_change(nullptr); } catch (...) {}
     try { sync->set_on_scope_state(nullptr); } catch (...) {}
+    try { sync->set_on_scope_revoked(nullptr); } catch (...) {}
     try { sync->set_on_error(nullptr); } catch (...) {}
     try { sync->disconnect(); } catch (...) {}
     sync.reset();
@@ -2168,12 +2280,14 @@ void swift_lattice::teardown_sync_v2_and_scoped_observers() noexcept {
         std::vector<sync_v2_ephemeral_observer_entry> retired_ephemeral;
         std::function<void(::lattice::sync_v2_state)> retired_state_cb;
         std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> retired_scope_cb;
+        std::function<void(const wire_v2::msg_scope_revoked&)> retired_revoked_cb;
         std::function<void(const std::string&)> retired_err_cb;
         {
             std::lock_guard<std::mutex> lock(sync_v2_callbacks_->mutex);
             retired_ephemeral.swap(sync_v2_callbacks_->ephemeral_observers);
             retired_state_cb = std::move(sync_v2_callbacks_->on_state_change);
             retired_scope_cb = std::move(sync_v2_callbacks_->on_scope_state);
+            retired_revoked_cb = std::move(sync_v2_callbacks_->on_scope_revoked);
             retired_err_cb = std::move(sync_v2_callbacks_->on_error);
         }
         retired_ephemeral.clear();
@@ -2209,13 +2323,17 @@ schema_intern_map swift_lattice::build_sync_v2_schema_map() {
             };
 
             if (prop.kind == property_kind::primitive || prop.kind == property_kind::union_type) {
-                sync_v2_column_schema col;
-                col.name = prop.column_name.empty() ? prop.name : prop.column_name;
-                col.type = (prop.kind == property_kind::union_type) ? column_type::text : prop.type;
-                col.nullable = (prop.kind == property_kind::union_type) ? true : prop.nullable;
-                col.is_vector = prop.is_vector;
-                col.is_geo_bounds = prop.is_geo_bounds;
-                tbl.columns.push_back(std::move(col));
+                const std::string col_name = prop.column_name.empty() ? prop.name : prop.column_name;
+                // Reserve system columns ("id", "globalId", and col_id == 0 "scopeKey")
+                if (col_name != "id" && col_name != "globalId" && col_name != "scopeKey") {
+                    sync_v2_column_schema col;
+                    col.name = col_name;
+                    col.type = (prop.kind == property_kind::union_type) ? column_type::text : prop.type;
+                    col.nullable = (prop.kind == property_kind::union_type) ? true : prop.nullable;
+                    col.is_vector = prop.is_vector;
+                    col.is_geo_bounds = prop.is_geo_bounds;
+                    tbl.columns.push_back(std::move(col));
+                }
             }
 
             if (prop.kind == property_kind::link && !prop.target_table.empty()) {
@@ -2429,6 +2547,26 @@ bool swift_lattice::enable_sync_v2(const swift_sync_v2_config& cfg) {
             cb = hub->on_scope_state;
         }
         if (cb) cb(scope_key, st, watermark_seq, err);
+    });
+    sync->set_on_scope_revoked([weak_hub](const wire_v2::msg_scope_revoked& msg) {
+        auto hub = weak_hub.lock();
+        if (!hub) return;
+        std::function<void(const wire_v2::msg_scope_revoked&)> revoked_cb;
+        std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> scope_cb;
+        {
+            std::lock_guard<std::mutex> lock(hub->mutex);
+            revoked_cb = hub->on_scope_revoked;
+            scope_cb = hub->on_scope_state;
+        }
+        if (revoked_cb) {
+            revoked_cb(msg);
+        }
+        if (scope_cb) {
+            const auto status = (msg.reason == wire_v2::scope_revoked_reason::scope_deleted)
+                ? wire_v2::sub_status::denied_not_found
+                : wire_v2::sub_status::denied_policy;
+            scope_cb(msg.scope_key, status, 0, msg.message);
+        }
     });
     sync->set_on_error([weak_hub](const std::string& err) {
         auto hub = weak_hub.lock();
@@ -2703,6 +2841,35 @@ void swift_lattice::sync_v2_set_on_scope_state(
         std::lock_guard<std::mutex> lock(sync_v2_callbacks_->mutex);
         retired = std::move(sync_v2_callbacks_->on_scope_state);
         sync_v2_callbacks_->on_scope_state = std::move(next);
+    }
+}
+
+void swift_lattice::sync_v2_set_on_scope_revoked(
+    void* context,
+    void (*callback)(void* ctx,
+                     const char* scope_key,
+                     int32_t reason,
+                     const char* message),
+    void (*destroy)(void*)) {
+    std::function<void(const wire_v2::msg_scope_revoked&)> next;
+    if (callback) {
+        auto shared_ctx = std::shared_ptr<void>(context, destroy ? destroy : [](void*){});
+        auto cb = callback;
+        next = [shared_ctx, cb](const wire_v2::msg_scope_revoked& msg) {
+            cb(shared_ctx.get(),
+               msg.scope_key.c_str(),
+               static_cast<int32_t>(msg.reason),
+               msg.message.c_str());
+        };
+    } else if (context && destroy) {
+        destroy(context);
+    }
+    if (!sync_v2_callbacks_) return;
+    std::function<void(const wire_v2::msg_scope_revoked&)> retired;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_callbacks_->mutex);
+        retired = std::move(sync_v2_callbacks_->on_scope_revoked);
+        sync_v2_callbacks_->on_scope_revoked = std::move(next);
     }
 }
 

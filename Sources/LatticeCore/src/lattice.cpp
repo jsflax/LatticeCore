@@ -2246,6 +2246,151 @@ void lattice_db::rebuild_attached_views(const std::vector<std::shared_ptr<databa
 }
 
 // ============================================================================
+// managed_base / model_base / managed<geo_bounds*> Sync v2-aware write helpers
+// ============================================================================
+
+void managed_base::update_column_value(const column_value_t& val) {
+    if (!is_bound()) return;
+    const bool capture_v2 = lattice != nullptr && lattice->is_sync_v2_capture_enabled();
+    if (!capture_v2) {
+        db->update(table_name, row_id, {{column_name, val}});
+        return;
+    }
+    const bool own_txn = !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        std::optional<std::string> old_scope;
+        if (column_name == "scopeKey") {
+            auto rows = db->query(
+                "SELECT scopeKey FROM " + table_name + " WHERE id = ? LIMIT 1", {row_id});
+            if (!rows.empty()) {
+                auto it = rows[0].find("scopeKey");
+                if (it != rows[0].end() && std::holds_alternative<std::string>(it->second)) {
+                    old_scope = std::get<std::string>(it->second);
+                }
+            }
+        }
+        db->update(table_name, row_id, {{column_name, val}});
+        if (column_name == "scopeKey") {
+            if (const auto* new_sk = std::get_if<std::string>(&val); new_sk && !new_sk->empty()) {
+                scope_key_ = *new_sk;
+            }
+        }
+        lattice->capture_sync_v2_update_column(table_name, row_id, column_name, val, old_scope);
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
+}
+
+void managed_base::update_geo_bounds_value(const std::optional<geo_bounds>& val) {
+    if (!is_bound()) return;
+    const bool capture_v2 = lattice != nullptr && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        if (val.has_value()) {
+            db->update(table_name, row_id, {
+                {column_name + "_minLat", val->min_lat},
+                {column_name + "_maxLat", val->max_lat},
+                {column_name + "_minLon", val->min_lon},
+                {column_name + "_maxLon", val->max_lon}
+            });
+        } else {
+            db->update(table_name, row_id, {
+                {column_name + "_minLat", nullptr},
+                {column_name + "_maxLat", nullptr},
+                {column_name + "_minLon", nullptr},
+                {column_name + "_maxLon", nullptr}
+            });
+        }
+        if (capture_v2) {
+            lattice->capture_sync_v2_update_geo_bounds(table_name, row_id, column_name, val);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
+}
+
+void model_base::persist_column_value_to_db(const std::string& name, const column_value_t& value) {
+    if (!is_managed()) return;
+    const bool capture_v2 = lattice_ != nullptr && lattice_->is_sync_v2_capture_enabled();
+    if (!capture_v2) {
+        db_->update(table_name_, id_, {{name, value}});
+        return;
+    }
+    const bool own_txn = !db_->is_in_transaction();
+    if (own_txn) db_->begin_transaction();
+    try {
+        std::optional<std::string> old_scope;
+        if (name == "scopeKey") {
+            auto rows = db_->query(
+                "SELECT scopeKey FROM " + table_name_ + " WHERE id = ? LIMIT 1", {id_});
+            if (!rows.empty()) {
+                auto it = rows[0].find("scopeKey");
+                if (it != rows[0].end() && std::holds_alternative<std::string>(it->second)) {
+                    old_scope = std::get<std::string>(it->second);
+                }
+            }
+        }
+        db_->update(table_name_, id_, {{name, value}});
+        if (name == "scopeKey") {
+            if (const auto* new_sk = std::get_if<std::string>(&value); new_sk && !new_sk->empty()) {
+                scope_key_ = *new_sk;
+            }
+        }
+        lattice_->capture_sync_v2_update_column(table_name_, id_, name, value, old_scope);
+        if (own_txn) db_->commit();
+    } catch (...) {
+        if (own_txn && db_->is_in_transaction()) {
+            try { db_->rollback(); } catch (...) {}
+        }
+        throw;
+    }
+}
+
+managed<geo_bounds*>& managed<geo_bounds*>::operator=(const geo_bounds& v) {
+    if (is_bound()) {
+        const bool capture_v2 = lattice != nullptr && lattice->is_sync_v2_capture_enabled();
+        const bool own_txn = capture_v2 && !db->is_in_transaction();
+        if (own_txn) db->begin_transaction();
+        try {
+            db->update(list_table_, list_row_id_, {
+                {"minLat", v.min_lat},
+                {"maxLat", v.max_lat},
+                {"minLon", v.min_lon},
+                {"maxLon", v.max_lon}
+            });
+            // Update R*Tree if it exists
+            if (db->table_exists(rtree_table_)) {
+                db->execute("UPDATE " + rtree_table_ + " SET minLat = ?, maxLat = ?, minLon = ?, maxLon = ? WHERE id = ?",
+                    {v.min_lat, v.max_lat, v.min_lon, v.max_lon, list_row_id_});
+            }
+            if (capture_v2) {
+                const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+                lattice->capture_sync_v2_geo_list_replace(list_table_, parent_global_id_, effective_scope);
+            }
+            if (own_txn) db->commit();
+        } catch (...) {
+            if (own_txn && db->is_in_transaction()) {
+                try { db->rollback(); } catch (...) {}
+            }
+            throw;
+        }
+    }
+    cached_value_ = v;
+    is_loaded_ = true;
+    return *this;
+}
+
+// ============================================================================
 // managed<std::vector<geo_bounds*>> method implementations
 // ============================================================================
 
@@ -2289,6 +2434,7 @@ void managed<std::vector<geo_bounds*>>::load_if_needed() const {
 
         auto wrapper = std::make_shared<managed<geo_bounds*>>(bounds);
         wrapper->bind_to_list_row(db, lattice, list_table_, rtree_table_, row_id, parent_global_id_);
+        wrapper->scope_key_ = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
         cached_objects_.push_back(wrapper);
     }
     loaded_ = true;
@@ -2307,18 +2453,34 @@ void managed<std::vector<geo_bounds*>>::push_back(const geo_bounds& bounds) {
 
     // Insert into list table using insert() which returns the row id
     const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
-    primary_key_t new_row_id = db->insert(list_table_, {
-        {"parent_id", parent_global_id_},
-        {"scopeKey", effective_scope},
-        {"minLat", bounds.min_lat},
-        {"maxLat", bounds.max_lat},
-        {"minLon", bounds.min_lon},
-        {"maxLon", bounds.max_lon}
-    });
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    primary_key_t new_row_id = 0;
+    try {
+        new_row_id = db->insert(list_table_, {
+            {"parent_id", parent_global_id_},
+            {"scopeKey", effective_scope},
+            {"minLat", bounds.min_lat},
+            {"maxLat", bounds.max_lat},
+            {"minLon", bounds.min_lon},
+            {"maxLon", bounds.max_lon}
+        });
+        if (capture_v2) {
+            lattice->capture_sync_v2_geo_list_replace(list_table_, parent_global_id_, effective_scope);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 
     // Create cached wrapper
     auto wrapper = std::make_shared<managed<geo_bounds*>>(bounds);
     wrapper->bind_to_list_row(db, lattice, list_table_, rtree_table_, new_row_id, parent_global_id_);
+    wrapper->scope_key_ = effective_scope;
     cached_objects_.push_back(wrapper);
 }
 
@@ -2337,7 +2499,22 @@ void managed<std::vector<geo_bounds*>>::erase(size_t index) {
     int64_t row_id_to_delete = cached_objects_[index]->list_row_id_;
 
     // Delete from database
-    db->execute("DELETE FROM " + list_table_ + " WHERE id = ?", {row_id_to_delete});
+    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        db->execute("DELETE FROM " + list_table_ + " WHERE id = ?", {row_id_to_delete});
+        if (capture_v2) {
+            lattice->capture_sync_v2_geo_list_replace(list_table_, parent_global_id_, effective_scope);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 
     // Update cache
     cached_objects_.erase(cached_objects_.begin() + static_cast<std::ptrdiff_t>(index));
@@ -2350,8 +2527,23 @@ void managed<std::vector<geo_bounds*>>::clear() {
     }
 
     // Delete all entries for this parent
-    std::string sql = "DELETE FROM " + list_table_ + " WHERE parent_id = ?";
-    db->execute(sql, {parent_global_id_});
+    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        std::string sql = "DELETE FROM " + list_table_ + " WHERE parent_id = ?";
+        db->execute(sql, {parent_global_id_});
+        if (capture_v2) {
+            lattice->capture_sync_v2_geo_list_replace(list_table_, parent_global_id_, effective_scope);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 
     // Clear cache
     cached_objects_.clear();

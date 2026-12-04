@@ -46,8 +46,19 @@ link_list::element_proxy& link_list::element_proxy::operator=(const dynamic_obje
         if (o.is_managed()) {
             list->managed_[idx] = &o.impl_->managed_;
         } else {
-            list->lattice->add_in_scope(*o.impl_.get(), list->managed_.scope_key_);
-            list->managed_[idx] = &o.impl_->managed_;
+            auto& db = list->lattice->db();
+            bool own_txn = !db.is_in_transaction();
+            if (own_txn) db.begin_transaction();
+            try {
+                list->lattice->add_in_scope(*o.impl_.get(), list->managed_.scope_key_);
+                list->managed_[idx] = &o.impl_->managed_;
+                if (own_txn) db.commit();
+            } catch (...) {
+                if (own_txn && db.is_in_transaction()) {
+                    try { db.rollback(); } catch (...) {}
+                }
+                throw;
+            }
         }
     } else {
         list->unmanaged_[idx] = o.shared();
@@ -126,6 +137,20 @@ void link_list::push_back(const swift_dynamic_object& obj) {
     } else {
         // For unmanaged, we need to store a pointer - this is tricky
         // For now, we don't support adding raw swift_dynamic_object to unmanaged list
+    }
+}
+
+void link_list::move(size_t from_idx, size_t to_idx) {
+    if (lattice) {
+        managed_.move(from_idx, to_idx);
+    } else {
+        if (from_idx >= unmanaged_.size() || to_idx >= unmanaged_.size()) {
+            throw std::out_of_range("Link list move index out of range");
+        }
+        if (from_idx == to_idx) return;
+        auto item = std::move(unmanaged_[from_idx]);
+        unmanaged_.erase(unmanaged_.begin() + static_cast<std::ptrdiff_t>(from_idx));
+        unmanaged_.insert(unmanaged_.begin() + static_cast<std::ptrdiff_t>(to_idx), std::move(item));
     }
 }
 

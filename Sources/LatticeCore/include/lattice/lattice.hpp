@@ -50,6 +50,7 @@ class lattice_db;
 class scoped_lattice_view;
 class synchronizer_base;
 class synchronizer;
+struct sync_v2_capture_bridge;
 
 /// Summary of local rows evicted by `lattice_db::evict_scope`.
 struct evict_scope_result {
@@ -1319,6 +1320,12 @@ public:
         std::vector<managed<U>> results;
         results.reserve(objects.size());
 
+        const bool capture_v2 = is_sync_v2_capture_enabled();
+        std::vector<std::pair<std::string, std::vector<std::pair<std::string, column_value_t>>>> captured_v2_items;
+        if (capture_v2) {
+            captured_v2_items.reserve(objects.size());
+        }
+
         // For a bulk upsert, any row that collides resolves to an UPDATE of an existing row
         // a live @Model instance may be backing. Signal flush_changes (which runs on this
         // thread at commit) to populate changed_fields so those live instances refresh.
@@ -1439,11 +1446,19 @@ public:
                 m.scope_key_ = effective_scope;
                 m.bind_to_db();
 
+                if (capture_v2 && sqlite3_changes(db_->handle()) > 0 && !actual_gid.empty()) {
+                    captured_v2_items.emplace_back(actual_gid, std::move(values));
+                }
+
                 results.push_back(std::move(m));
 
                 // Reset for next iteration
                 sqlite3_reset(stmt);
                 sqlite3_clear_bindings(stmt);
+            }
+
+            if (capture_v2 && !captured_v2_items.empty()) {
+                capture_sync_v2_insert_bulk(schema.table_name, effective_scope, captured_v2_items);
             }
 
             if (!was_in_transaction) {
@@ -1548,7 +1563,8 @@ public:
             }
         }
 
-        const bool started_geo_txn = has_pending_geo_lists && !db_->is_in_transaction();
+        const bool capture_v2 = is_sync_v2_capture_enabled();
+        const bool started_geo_txn = (has_pending_geo_lists || capture_v2) && !db_->is_in_transaction();
         if (started_geo_txn) {
             db_->begin_transaction();
         }
@@ -1563,6 +1579,7 @@ public:
                 tls_notify_local_object_observers_ = true;
             }
             auto id = db_->insert(schema.table_name, values, effective_conflict_columns);
+            const bool row_mutated = (id != 0) || (db_->changes() > 0);
 
             // Upserts must rebind to the row that actually holds the data: when
             // ON CONFLICT takes the DO UPDATE path the pre-existing row keeps its
@@ -1617,6 +1634,10 @@ public:
             // Bind all properties so writes go to DB
             obj.bind_to_db();
 
+            if (capture_v2 && row_mutated && !actual_gid.empty()) {
+                capture_sync_v2_insert(schema.table_name, actual_gid, effective_scope, values);
+            }
+
             // Persist geo_bounds lists (must happen after bind_to_db so properties are bound)
             persist_geo_bounds_lists(obj, schema.table_name, actual_gid, effective_scope);
 
@@ -1651,6 +1672,9 @@ public:
                         std::string sql = "INSERT INTO " + list_table +
                             " (parent_id, scopeKey, minLat, maxLat, minLon, maxLon) VALUES (?, ?, ?, ?, ?, ?)";
                         db_->execute(sql, {global_id, effective_scope, bounds.min_lat, bounds.max_lat, bounds.min_lon, bounds.max_lon});
+                    }
+                    if (is_sync_v2_capture_enabled()) {
+                        capture_sync_v2_geo_list_replace(list_table, global_id, effective_scope);
                     }
                 }
             }
@@ -1789,18 +1813,22 @@ public:
     /// rollback may subsequently clear current rows without touching these.
     void seal_change_buffer() noexcept {
         std::lock_guard<std::mutex> lock(change_buffer_mutex_);
+        if (std::exchange(txn_sync_v2_outbox_dirty_, false)) {
+            committed_sync_v2_nudge_.store(true, std::memory_order_release);
+        }
         if (change_buffer_.empty()) ++committed_empty_epochs_;
         else {
             auto& batch = change_buffer_.back();
             batch.notify_local_objects = std::exchange(tls_notify_local_object_observers_, false);
             batch.applying_remote = applying_remote_changes_.load(std::memory_order_acquire);
-            batch.suppress_sync_upload = tls_evicting_scope_;
+            batch.suppress_sync_upload = tls_evicting_scope_ || tls_suppress_sync_v2_capture_;
             committed_change_buffer_.splice(committed_change_buffer_.end(), change_buffer_);
         }
     }
 
     void discard_change_buffer() {
         std::lock_guard<std::mutex> lock(change_buffer_mutex_);
+        txn_sync_v2_outbox_dirty_ = false;
         change_buffer_.clear();
     }
 
@@ -1822,7 +1850,15 @@ public:
         constexpr int kMaxDrainRounds = 64;
         bool delivered_any = false;
         std::exception_ptr first_failure;
-        auto finish = [&]() {
+        auto finish = [&](bool allow_v2_nudge) {
+            if (allow_v2_nudge &&
+                committed_sync_v2_nudge_.exchange(false, std::memory_order_acq_rel)) {
+                try {
+                    nudge_sync_v2_upload();
+                } catch (...) {
+                    if (!first_failure) first_failure = std::current_exception();
+                }
+            }
             if (first_failure) std::rethrow_exception(first_failure);
             return delivered_any;
         };
@@ -1830,14 +1866,14 @@ public:
             size_t batches = 0;
             {
                 std::lock_guard<std::mutex> lock(change_buffer_mutex_);
-                if (is_flushing_) return finish();
+                if (is_flushing_) return finish(false);
                 batches = committed_change_buffer_.size();
                 if (batches == 0 && committed_empty_epochs_ != 0) batches = 1;
             }
-            if (batches == 0) return finish();
+            if (batches == 0) return finish(true);
             for (size_t batch = 0; batch < batches; ++batch) {
                 try {
-                    if (!flush_changes_once()) return finish();
+                    if (!flush_changes_once()) return finish(false);
                 } catch (...) {
                     if (!first_failure) first_failure = std::current_exception();
                 }
@@ -1846,7 +1882,7 @@ public:
         }
         LOG_WARN("flush_changes", "observer feedback reached %d drain rounds — "
                  "remaining entries deliver on the next write", kMaxDrainRounds);
-        return finish();
+        return finish(true);
     }
 
     /// Single flush pass (implementation detail of flush_changes). Returns
@@ -3520,7 +3556,26 @@ public:
                 was_in_transaction = true;
             }
 
+            const bool capture_v2 = is_sync_v2_capture_enabled();
+            std::string row_scope = obj.scope_key_.empty() ? std::string(kDefaultScopeKey) : obj.scope_key_;
+            if (capture_v2 && !gid.empty()) {
+                try {
+                    auto srows = db_->query(
+                        "SELECT scopeKey FROM " + table_name + " WHERE id = ? LIMIT 1", {obj.id_});
+                    if (!srows.empty()) {
+                        auto sit = srows[0].find("scopeKey");
+                        if (sit != srows[0].end() && std::holds_alternative<std::string>(sit->second)) {
+                            row_scope = std::get<std::string>(sit->second);
+                        }
+                    }
+                } catch (...) {}
+            }
+
             db_->remove(table_name, obj.id_);
+            const bool row_deleted = db_->changes() > 0;
+            if (capture_v2 && row_deleted && !gid.empty()) {
+                capture_sync_v2_erase(table_name, gid, row_scope);
+            }
 
             // Cascade: clean up internal-table rows that referenced this object.
             //
@@ -3550,6 +3605,10 @@ public:
                 if (target_it != link_tables_by_rhs_target_.end()) {
                     for (const auto& link_table : target_it->second) {
                         if (db_->table_exists(link_table)) {
+                            if (capture_v2) {
+                                capture_sync_v2_link_cascade_for_deleted_rhs(
+                                    link_table, {gid}, /*is_virtual=*/false, table_name);
+                            }
                             db_->execute(
                                 "DELETE FROM " + link_table + " WHERE rhs = ?", {gid});
                         }
@@ -3559,6 +3618,10 @@ public:
                 // (rare; normally empty after `ensure_link_tables()`).
                 for (const auto& link_table : link_tables_unknown_target_) {
                     if (db_->table_exists(link_table)) {
+                        if (capture_v2) {
+                            capture_sync_v2_link_cascade_for_deleted_rhs(
+                                link_table, {gid}, /*is_virtual=*/false, table_name);
+                        }
                         db_->execute(
                             "DELETE FROM " + link_table + " WHERE rhs = ?", {gid});
                     }
@@ -3566,6 +3629,10 @@ public:
                 // Virtual link tables — polymorphic rhs, scope by rhs_type.
                 for (const auto& link_table : virtual_link_tables_) {
                     if (db_->table_exists(link_table)) {
+                        if (capture_v2) {
+                            capture_sync_v2_link_cascade_for_deleted_rhs(
+                                link_table, {gid}, /*is_virtual=*/true, table_name);
+                        }
                         db_->execute(
                             "DELETE FROM " + link_table +
                             " WHERE rhs = ? AND rhs_type = ?",
@@ -3579,6 +3646,9 @@ public:
                             db_->execute(
                                 "DELETE FROM " + list_table + " WHERE parent_id = ?",
                                 {gid});
+                            if (capture_v2 && db_->changes() > 0) {
+                                capture_sync_v2_geo_list_replace(list_table, gid, row_scope);
+                            }
                         }
                     }
                 }
@@ -3966,16 +4036,25 @@ public:
     /// cascade against the wrong row set.
     bool delete_where(const std::string& table_name, std::optional<std::string> where_clause = std::nullopt,
                       const std::vector<column_value_t>& params = {}) {
+        const bool skip_cascade = is_non_cascading_table(table_name);
+        const bool capture_v2 = !skip_cascade && is_sync_v2_capture_enabled();
+        const bool own_txn = capture_v2 && !db_->is_in_transaction();
+        if (own_txn) db_->begin_transaction();
         try {
-            const bool skip_cascade = is_non_cascading_table(table_name);
-
             std::vector<std::string> gids_for_vec0;
+            std::vector<std::pair<std::string, std::string>> erased_v2_rows;
 
             if (!skip_cascade) {
-                // Collect gids first for vec0 cleanup, then issue one bulk
-                // DELETE per cascade target table. See `remove(...)` for the
+                // Collect gids first for vec0 cleanup (and scopeKey when Sync v2 capture is active),
+                // then issue one bulk DELETE per cascade target table. See `remove(...)` for the
                 // per-kind rationale (link vs union vs list).
-                std::string select_sql = "SELECT globalId FROM " + table_name;
+                bool has_scope_col = false;
+                if (capture_v2 && db_->table_exists(table_name)) {
+                    has_scope_col = db_->get_table_info(table_name).count("scopeKey") > 0;
+                }
+                std::string select_sql = has_scope_col
+                    ? ("SELECT globalId, scopeKey FROM " + table_name)
+                    : ("SELECT globalId FROM " + table_name);
                 if (where_clause.has_value()) {
                     select_sql += " WHERE " + *where_clause;
                 }
@@ -3987,6 +4066,16 @@ public:
                     auto gid = std::get<std::string>(gid_it->second);
                     if (gid.empty()) continue;
                     gids_for_vec0.push_back(gid);
+                    if (capture_v2) {
+                        std::string sk = kDefaultScopeKey;
+                        if (has_scope_col) {
+                            auto sk_it = gid_row.find("scopeKey");
+                            if (sk_it != gid_row.end() && std::holds_alternative<std::string>(sk_it->second)) {
+                                sk = std::get<std::string>(sk_it->second);
+                            }
+                        }
+                        erased_v2_rows.emplace_back(gid, std::move(sk));
+                    }
                 }
 
                 if (!gids_for_vec0.empty()) {
@@ -4002,6 +4091,10 @@ public:
                     if (target_it != link_tables_by_rhs_target_.end()) {
                         for (const auto& link_table : target_it->second) {
                             if (db_->table_exists(link_table)) {
+                                if (capture_v2) {
+                                    capture_sync_v2_link_cascade_for_deleted_rhs(
+                                        link_table, gids_for_vec0, /*is_virtual=*/false, table_name);
+                                }
                                 db_->execute(
                                     "DELETE FROM " + link_table +
                                     " WHERE rhs IN (" + parent_sub + ")", params);
@@ -4010,6 +4103,10 @@ public:
                     }
                     for (const auto& link_table : link_tables_unknown_target_) {
                         if (db_->table_exists(link_table)) {
+                            if (capture_v2) {
+                                capture_sync_v2_link_cascade_for_deleted_rhs(
+                                    link_table, gids_for_vec0, /*is_virtual=*/false, table_name);
+                            }
                             db_->execute(
                                 "DELETE FROM " + link_table +
                                 " WHERE rhs IN (" + parent_sub + ")", params);
@@ -4017,6 +4114,10 @@ public:
                     }
                     for (const auto& link_table : virtual_link_tables_) {
                         if (db_->table_exists(link_table)) {
+                            if (capture_v2) {
+                                capture_sync_v2_link_cascade_for_deleted_rhs(
+                                    link_table, gids_for_vec0, /*is_virtual=*/true, table_name);
+                            }
                             // `rhs_type = ?` precedes the subquery in the
                             // statement text, so its binding must precede the
                             // predicate's.
@@ -4037,6 +4138,11 @@ public:
                                 db_->execute(
                                     "DELETE FROM " + list_table +
                                     " WHERE parent_id IN (" + parent_sub + ")", params);
+                                if (capture_v2 && db_->changes() > 0) {
+                                    for (const auto& [egid, esk] : erased_v2_rows) {
+                                        capture_sync_v2_geo_list_replace(list_table, egid, esk);
+                                    }
+                                }
                             }
                         }
                     }
@@ -4049,14 +4155,24 @@ public:
             }
             db_->execute(sql, params);
 
+            if (capture_v2 && !erased_v2_rows.empty()) {
+                for (const auto& [egid, esk] : erased_v2_rows) {
+                    capture_sync_v2_erase(table_name, egid, esk);
+                }
+            }
+
             if (!skip_cascade) {
                 // Defensive vec0 cleanup: the DELETE trigger should have removed
                 // vec0 entries, but under write contention it can silently fail.
                 cleanup_vec0_entries(table_name, gids_for_vec0);
             }
 
+            if (own_txn) db_->commit();
             return true;
         } catch (...) {
+            if (own_txn && db_->is_in_transaction()) {
+                try { db_->rollback(); } catch (...) {}
+            }
             return false;
         }
     }
@@ -7430,7 +7546,108 @@ public:
     /// Set during `evict_scope()` so outbox hooks / sync upload triggers ignore
     /// local scope-eviction DELETEs (`EVICT != DELETE`).
     static inline thread_local bool tls_evicting_scope_ = false;
+
+    /// Set during Sync v2 remote apply (`STREAM_TX`, `BOOTSTRAP_END`,
+    /// `SCOPE_REVOKED`, or `enqueue_local_tx(..., apply_locally=true)`) so
+    /// local write capture NEVER echoes remote instructions back into
+    /// `_lattice_sync_outbox_v2`.
+    static inline thread_local bool tls_suppress_sync_v2_capture_ = false;
+
+    struct sync_v2_capture_suppress_guard {
+        bool previous;
+        sync_v2_capture_suppress_guard() noexcept
+            : previous(tls_suppress_sync_v2_capture_) {
+            tls_suppress_sync_v2_capture_ = true;
+        }
+        ~sync_v2_capture_suppress_guard() {
+            tls_suppress_sync_v2_capture_ = previous;
+        }
+        sync_v2_capture_suppress_guard(const sync_v2_capture_suppress_guard&) = delete;
+        sync_v2_capture_suppress_guard& operator=(const sync_v2_capture_suppress_guard&) = delete;
+    };
+
+    // Sync v2 local write capture hooks (implemented in sync_v2.cpp).
+    void attach_sync_v2_bridge(std::shared_ptr<sync_v2_capture_bridge> bridge);
+    void detach_sync_v2_bridge(const std::shared_ptr<sync_v2_capture_bridge>& bridge);
+    void clear_sync_v2_bridge() noexcept;
+    bool is_sync_v2_capture_enabled() const;
+    void mark_sync_v2_outbox_dirty() noexcept {
+        std::lock_guard<std::mutex> lock(change_buffer_mutex_);
+        txn_sync_v2_outbox_dirty_ = true;
+    }
+    void nudge_sync_v2_upload();
+    std::string midpoint_list_ord(std::string_view prev_ord, std::string_view next_ord);
+
+    void capture_sync_v2_insert(
+        const std::string& table_name,
+        const std::string& global_id,
+        const std::string& scope_key,
+        const std::vector<std::pair<std::string, column_value_t>>& values);
+    void capture_sync_v2_insert_bulk(
+        const std::string& table_name,
+        const std::string& scope_key,
+        const std::vector<std::pair<std::string, std::vector<std::pair<std::string, column_value_t>>>>& items);
+    void capture_sync_v2_update_column(
+        const std::string& table_name,
+        int64_t row_id,
+        const std::string& col_name,
+        const column_value_t& value,
+        const std::optional<std::string>& old_scope_key = std::nullopt);
+    void capture_sync_v2_update_geo_bounds(
+        const std::string& table_name,
+        int64_t row_id,
+        const std::string& prop_name,
+        const std::optional<geo_bounds>& bounds);
+    void capture_sync_v2_erase(
+        const std::string& table_name,
+        const std::string& global_id,
+        const std::string& scope_key);
+    void capture_sync_v2_set_link(
+        const std::string& link_table,
+        const std::string& lhs_gid,
+        const std::optional<std::string>& rhs_gid,
+        const std::string& rhs_table,
+        const std::string& scope_key);
+    void capture_sync_v2_link_list_insert(
+        const std::string& link_table,
+        const std::string& link_gid,
+        const std::string& lhs_gid,
+        const std::string& rhs_gid,
+        const std::string& rhs_table,
+        const std::string& ord,
+        const std::string& scope_key);
+    void capture_sync_v2_link_list_move(
+        const std::string& link_table,
+        const std::string& link_gid,
+        const std::string& lhs_gid,
+        const std::string& new_ord,
+        const std::string& scope_key);
+    void capture_sync_v2_link_list_erase(
+        const std::string& link_table,
+        const std::string& link_gid,
+        const std::string& lhs_gid,
+        const std::string& scope_key);
+    void capture_sync_v2_union_upsert(
+        const std::string& union_table,
+        const std::string& union_gid,
+        const std::string& case_tag,
+        const std::vector<std::pair<std::string, column_value_t>>& fields,
+        const std::string& scope_key);
+    void capture_sync_v2_geo_list_replace(
+        const std::string& geo_table,
+        const std::string& owner_gid,
+        const std::string& scope_key);
+    void capture_sync_v2_link_cascade_for_deleted_rhs(
+        const std::string& link_table,
+        const std::vector<std::string>& deleted_rhs_gids,
+        bool is_virtual,
+        const std::string& deleted_table);
 private:
+    mutable std::mutex sync_v2_bridge_mutex_;
+    std::shared_ptr<sync_v2_capture_bridge> sync_v2_bridge_;
+    std::atomic<bool> has_sync_v2_bridge_{false};
+    std::atomic<bool> committed_sync_v2_nudge_{false};
+    bool txn_sync_v2_outbox_dirty_ = false;
 
     /// Resolve conflict columns for upsert: prefer Epoch 10 scoped `UNIQUE(scopeKey, ...)`
     /// indexes, falling back to unscoped `<cols...>` only if the table has a raw legacy
@@ -10258,36 +10475,112 @@ std::optional<global_id_t> managed<T*, std::enable_if_t<is_model<T>::value>>::ge
 }
 
 template<typename T>
-void managed<T*, std::enable_if_t<is_model<T>::value>>::set_link(const global_id_t& child_global_id) {
+void managed<T*, std::enable_if_t<is_model<T>::value>>::set_link(
+    const global_id_t& child_global_id, const std::string& child_table) {
     if (!is_bound() || link_table_.empty()) return;
 
+    const std::string resolved_rhs_table = !child_table.empty() ? child_table : get_target_table();
+
     // Ensure link table exists (to-one link)
-    lattice->ensure_link_table(link_table_, table_name, get_target_table(), /*is_list=*/false);
+    if (is_virtual_) {
+        lattice->ensure_virtual_link_table(link_table_, table_name, /*is_list=*/false);
+    } else {
+        lattice->ensure_link_table(link_table_, table_name, resolved_rhs_table, /*is_list=*/false);
+    }
 
-    // Delete existing link first
-    clear_link();
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        // Delete existing link first (do not emit intermediate SetLink(nullopt))
+        clear_link(/*emit_capture=*/false);
 
-    // Insert new link with parent's scopeKey
-    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
-    std::string sql = "INSERT INTO " + link_table_ + " (lhs, rhs, scopeKey) VALUES (?, ?, ?)";
-    db->execute(sql, {parent_global_id_, child_global_id, effective_scope});
+        // Insert new link with parent's scopeKey
+        const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+        if (is_virtual_) {
+            std::string sql = "INSERT INTO " + link_table_ + " (lhs, rhs, rhs_type, scopeKey) VALUES (?, ?, ?, ?)";
+            db->execute(sql, {parent_global_id_, child_global_id, resolved_rhs_table, effective_scope});
+        } else {
+            std::string sql = "INSERT INTO " + link_table_ + " (lhs, rhs, scopeKey) VALUES (?, ?, ?)";
+            db->execute(sql, {parent_global_id_, child_global_id, effective_scope});
+        }
+
+        if (capture_v2) {
+            lattice->capture_sync_v2_set_link(
+                link_table_, parent_global_id_, child_global_id,
+                is_virtual_ ? resolved_rhs_table : std::string{}, effective_scope);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 }
 
 template<typename T>
-void managed<T*, std::enable_if_t<is_model<T>::value>>::clear_link() {
+void managed<T*, std::enable_if_t<is_model<T>::value>>::clear_link(bool emit_capture) {
     if (!is_bound() || link_table_.empty()) return;
 
-    // Link table may not exist yet
-    if (!db->table_exists(link_table_)) return;
+    const bool capture_v2 = emit_capture && lattice && lattice->is_sync_v2_capture_enabled();
+    const bool table_present = db->table_exists(link_table_);
+    if (!table_present && !capture_v2) return;
 
-    std::string sql = "DELETE FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE";
-    db->execute(sql, {parent_global_id_});
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        if (table_present) {
+            std::string sql = "DELETE FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE";
+            db->execute(sql, {parent_global_id_});
+        }
+        if (capture_v2) {
+            const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+            lattice->capture_sync_v2_set_link(
+                link_table_, parent_global_id_, std::nullopt, "", effective_scope);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 }
 
 template<typename T>
 void managed<T*, std::enable_if_t<is_model<T>::value>>::load_if_needed() const {
     if (loaded_) return;
     loaded_ = true;
+
+    if (is_virtual_) {
+        if (!is_bound() || link_table_.empty() || !db->table_exists(link_table_)) {
+            cached_object_.reset();
+            return;
+        }
+        auto rows = db->query(
+            "SELECT rhs, rhs_type FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE LIMIT 1",
+            {parent_global_id_});
+        if (rows.empty()) {
+            cached_object_.reset();
+            return;
+        }
+        auto rhs_it = rows[0].find("rhs");
+        auto type_it = rows[0].find("rhs_type");
+        if (rhs_it == rows[0].end() || !std::holds_alternative<std::string>(rhs_it->second)) {
+            cached_object_.reset();
+            return;
+        }
+        const std::string child_gid = std::get<std::string>(rhs_it->second);
+        const std::string rhs_type = (type_it != rows[0].end() && std::holds_alternative<std::string>(type_it->second))
+            ? std::get<std::string>(type_it->second)
+            : get_target_table();
+        auto found = lattice->find_by_global_id<T>(child_gid, rhs_type);
+        if (found.has_value()) {
+            cached_object_ = std::make_shared<managed<T>>(std::move(*found));
+        }
+        return;
+    }
 
     auto child_gid = get_linked_id();
     if (!child_gid.has_value()) {
@@ -10308,17 +10601,28 @@ managed<T*, std::enable_if_t<is_model<T>::value>>&
 managed<T*, std::enable_if_t<is_model<T>::value>>::operator=(const T& obj) {
     // Create managed version from unmanaged struct and bind to DB (inheriting parent's scopeKey)
     const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    const bool own_txn = lattice != nullptr && db != nullptr &&
+                         lattice->is_sync_v2_capture_enabled() && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
     managed<T> m(obj);
-    if (lattice != nullptr) {
-        if constexpr(has_instance_schema<T>::value) {
-            lattice->bind_managed(m, obj.instance_schema(), {}, "", effective_scope);
-        } else {
-            lattice->bind_managed(m, managed<T>::schema(), {}, "", effective_scope);
+    try {
+        if (lattice != nullptr) {
+            if constexpr(has_instance_schema<T>::value) {
+                lattice->bind_managed(m, obj.instance_schema(), {}, "", effective_scope);
+            } else {
+                lattice->bind_managed(m, managed<T>::schema(), {}, "", effective_scope);
+            }
         }
-    }
 
-    if (is_bound() && m.is_valid()) {
-        set_link(m.global_id());
+        if (is_bound() && m.is_valid()) {
+            set_link(m.global_id(), m.table_name_);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
     }
 
     cached_object_ = std::make_shared<managed<T>>(std::move(m));
@@ -10333,18 +10637,29 @@ managed<T*, std::enable_if_t<is_model<T>::value>>::operator=(managed<T>* obj) {
         return operator=(nullptr);
     }
 
-    // If the object isn't in the database yet, bind it (inheriting parent's scopeKey)
-    if (!obj->is_valid() && lattice != nullptr) {
-        const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
-        if constexpr(has_instance_schema<T>::value) {
-            lattice->bind_managed(*obj, obj->instance_schema(), {}, "", effective_scope);
-        } else {
-            lattice->bind_managed(*obj, managed<T>::schema(), {}, "", effective_scope);
+    const bool own_txn = lattice != nullptr && db != nullptr &&
+                         lattice->is_sync_v2_capture_enabled() && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        // If the object isn't in the database yet, bind it (inheriting parent's scopeKey)
+        if (!obj->is_valid() && lattice != nullptr) {
+            const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+            if constexpr(has_instance_schema<T>::value) {
+                lattice->bind_managed(*obj, obj->instance_schema(), {}, "", effective_scope);
+            } else {
+                lattice->bind_managed(*obj, managed<T>::schema(), {}, "", effective_scope);
+            }
         }
-    }
 
-    if (is_bound() && obj->is_valid()) {
-        set_link(obj->global_id());
+        if (is_bound() && obj->is_valid()) {
+            set_link(obj->global_id(), obj->table_name_);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
     }
 
     cached_object_ = std::make_shared<managed<T>>(*obj);
@@ -10359,14 +10674,25 @@ managed<T*, std::enable_if_t<is_model<T>::value>>::operator=(managed<T*> obj) {
         return operator=(nullptr);
     }
 
-    // If the object isn't in the database yet, bind it (inheriting parent's scopeKey)
-    if (!obj->is_valid() && lattice != nullptr) {
-        const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
-        lattice->bind_managed(*obj, managed<T>::schema(), {}, "", effective_scope);
-    }
+    const bool own_txn = lattice != nullptr && db != nullptr &&
+                         lattice->is_sync_v2_capture_enabled() && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        // If the object isn't in the database yet, bind it (inheriting parent's scopeKey)
+        if (!obj->is_valid() && lattice != nullptr) {
+            const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+            lattice->bind_managed(*obj, managed<T>::schema(), {}, "", effective_scope);
+        }
 
-    if (is_bound() && obj->is_valid()) {
-        set_link(obj->global_id());
+        if (is_bound() && obj->is_valid()) {
+            set_link(obj->global_id(), obj->table_name_);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
     }
 
     cached_object_ = std::make_shared<managed<T>>(*obj);
@@ -10462,11 +10788,27 @@ void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::add_virtual
 
     lattice->ensure_virtual_link_table(link_table_, table_name, /*is_list=*/true);
 
-    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
-    const std::string ord = lattice->next_list_ord(link_table_, parent_global_id_);
-    std::string sql = "INSERT OR IGNORE INTO " + link_table_ +
-                      " (lhs, rhs, rhs_type, scopeKey, ord) VALUES (?, ?, ?, ?, ?)";
-    db->execute(sql, {parent_global_id_, child_global_id, child_table, effective_scope, ord});
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+        const std::string ord = lattice->next_list_ord(link_table_, parent_global_id_);
+        const std::string link_gid = uuid_t::generate().to_string();
+        std::string sql = "INSERT OR IGNORE INTO " + link_table_ +
+                          " (globalId, lhs, rhs, rhs_type, scopeKey, ord) VALUES (?, ?, ?, ?, ?, ?)";
+        db->execute(sql, {link_gid, parent_global_id_, child_global_id, child_table, effective_scope, ord});
+        if (capture_v2 && db->changes() > 0) {
+            lattice->capture_sync_v2_link_list_insert(
+                link_table_, link_gid, parent_global_id_, child_global_id, child_table, ord, effective_scope);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 }
 
 template<typename T>
@@ -10481,11 +10823,27 @@ void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::add_link(co
     // constraint failure. Upsert paths re-append after rebinding to a
     // pre-existing row; erroring there would make every upsert+append
     // caller check membership first.
-    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
-    const std::string ord = lattice->next_list_ord(link_table_, parent_global_id_);
-    std::string sql = "INSERT OR IGNORE INTO " + link_table_ +
-                      " (lhs, rhs, scopeKey, ord) VALUES (?, ?, ?, ?)";
-    db->execute(sql, {parent_global_id_, child_global_id, effective_scope, ord});
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+        const std::string ord = lattice->next_list_ord(link_table_, parent_global_id_);
+        const std::string link_gid = uuid_t::generate().to_string();
+        std::string sql = "INSERT OR IGNORE INTO " + link_table_ +
+                          " (globalId, lhs, rhs, scopeKey, ord) VALUES (?, ?, ?, ?, ?)";
+        db->execute(sql, {link_gid, parent_global_id_, child_global_id, effective_scope, ord});
+        if (capture_v2 && db->changes() > 0) {
+            lattice->capture_sync_v2_link_list_insert(
+                link_table_, link_gid, parent_global_id_, child_global_id, "", ord, effective_scope);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 }
 
 template<typename T>
@@ -10554,20 +10912,101 @@ template<typename T>
 void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::push_back(const T& obj) {
     // Create managed version and bind to DB (inheriting parent's scopeKey)
     const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    const bool own_txn = lattice != nullptr && db != nullptr &&
+                         lattice->is_sync_v2_capture_enabled() && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
     managed<T> m(obj);
-    if (lattice != nullptr) {
-        lattice->bind_managed(m, managed<T>::schema(), {}, "", effective_scope);
-    }
-
-    if (is_bound() && m.is_valid()) {
-        if (is_virtual_) {
-            add_virtual_link(m.global_id(), m.table_name_);
-        } else {
-            add_link(m.global_id());
+    try {
+        if (lattice != nullptr) {
+            lattice->bind_managed(m, managed<T>::schema(), {}, "", effective_scope);
         }
+
+        if (is_bound() && m.is_valid()) {
+            if (is_virtual_) {
+                add_virtual_link(m.global_id(), m.table_name_);
+            } else {
+                add_link(m.global_id());
+            }
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
     }
 
     cached_objects_.push_back(std::make_shared<managed<T>>(std::move(m)));
+}
+
+template<typename T>
+void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::move(
+    size_t from_index, size_t to_index) {
+    if (!is_bound() || link_table_.empty() || !db->table_exists(link_table_)) return;
+
+    struct link_row_info {
+        std::string gid;
+        std::string ord;
+        std::string scope_key;
+    };
+    const auto cols = db->get_table_info(link_table_);
+    const bool has_scope = cols.count("scopeKey") > 0;
+    const std::string sql = has_scope
+        ? ("SELECT globalId, ord, scopeKey FROM " + link_table_ +
+           " WHERE lhs = ? COLLATE NOCASE ORDER BY ord ASC, CASE WHEN ord = '' THEN rowid ELSE 0 END ASC, rhs ASC")
+        : ("SELECT globalId, ord FROM " + link_table_ +
+           " WHERE lhs = ? COLLATE NOCASE ORDER BY ord ASC, CASE WHEN ord = '' THEN rowid ELSE 0 END ASC, rhs ASC");
+    auto rows = db->query(sql, {parent_global_id_});
+    if (from_index >= rows.size() || to_index >= rows.size()) {
+        throw std::out_of_range("Link list move index out of range");
+    }
+    if (from_index == to_index) return;
+
+    std::vector<link_row_info> items;
+    items.reserve(rows.size());
+    const std::string fallback_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    for (const auto& r : rows) {
+        link_row_info info;
+        if (auto it = r.find("globalId"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+            info.gid = std::get<std::string>(it->second);
+        }
+        if (auto it = r.find("ord"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+            info.ord = std::get<std::string>(it->second);
+        }
+        if (has_scope) {
+            if (auto it = r.find("scopeKey"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                info.scope_key = std::get<std::string>(it->second);
+            }
+        }
+        if (info.scope_key.empty()) info.scope_key = fallback_scope;
+        items.push_back(std::move(info));
+    }
+
+    const link_row_info moved = items[from_index];
+    items.erase(items.begin() + static_cast<std::ptrdiff_t>(from_index));
+    const std::string prev_ord = (to_index > 0) ? items[to_index - 1].ord : std::string{};
+    const std::string next_ord = (to_index < items.size()) ? items[to_index].ord : std::string{};
+    const std::string new_ord = lattice->midpoint_list_ord(prev_ord, next_ord);
+
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        db->execute("UPDATE " + link_table_ + " SET ord = ? WHERE globalId = ?", {new_ord, moved.gid});
+        if (capture_v2 && !moved.gid.empty()) {
+            lattice->capture_sync_v2_link_list_move(
+                link_table_, moved.gid, parent_global_id_, new_ord, moved.scope_key);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
+
+    loaded_ = false;
+    cached_objects_.clear();
 }
 
 template<typename T>
@@ -10575,12 +11014,56 @@ void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::erase(manag
     if (!obj || !obj->is_valid()) return;
 
     if (is_bound() && !link_table_.empty() && db->table_exists(link_table_)) {
-        if (is_virtual_) {
-            std::string sql = "DELETE FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE AND rhs = ? COLLATE NOCASE AND rhs_type = ?";
-            db->execute(sql, {parent_global_id_, obj->global_id(), obj->table_name_});
-        } else {
-            std::string sql = "DELETE FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE AND rhs = ? COLLATE NOCASE";
-            db->execute(sql, {parent_global_id_, obj->global_id()});
+        const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+        const bool own_txn = capture_v2 && !db->is_in_transaction();
+        if (own_txn) db->begin_transaction();
+        try {
+            std::vector<std::pair<std::string, std::string>> deleted_links;
+            const std::string fallback_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+            if (capture_v2) {
+                const bool has_scope = db->get_table_info(link_table_).count("scopeKey") > 0;
+                const std::string sel_cols = has_scope ? "globalId, scopeKey" : "globalId";
+                auto rows = is_virtual_
+                    ? db->query("SELECT " + sel_cols + " FROM " + link_table_ +
+                                " WHERE lhs = ? COLLATE NOCASE AND rhs = ? COLLATE NOCASE AND rhs_type = ?",
+                                {parent_global_id_, obj->global_id(), obj->table_name_})
+                    : db->query("SELECT " + sel_cols + " FROM " + link_table_ +
+                                " WHERE lhs = ? COLLATE NOCASE AND rhs = ? COLLATE NOCASE",
+                                {parent_global_id_, obj->global_id()});
+                for (const auto& r : rows) {
+                    std::string lgid;
+                    std::string sk = fallback_scope;
+                    if (auto it = r.find("globalId"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                        lgid = std::get<std::string>(it->second);
+                    }
+                    if (has_scope) {
+                        if (auto it = r.find("scopeKey"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                            sk = std::get<std::string>(it->second);
+                        }
+                    }
+                    if (!lgid.empty()) deleted_links.emplace_back(std::move(lgid), std::move(sk));
+                }
+            }
+
+            if (is_virtual_) {
+                std::string sql = "DELETE FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE AND rhs = ? COLLATE NOCASE AND rhs_type = ?";
+                db->execute(sql, {parent_global_id_, obj->global_id(), obj->table_name_});
+            } else {
+                std::string sql = "DELETE FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE AND rhs = ? COLLATE NOCASE";
+                db->execute(sql, {parent_global_id_, obj->global_id()});
+            }
+
+            if (capture_v2) {
+                for (const auto& [lgid, sk] : deleted_links) {
+                    lattice->capture_sync_v2_link_list_erase(link_table_, lgid, parent_global_id_, sk);
+                }
+            }
+            if (own_txn) db->commit();
+        } catch (...) {
+            if (own_txn && db->is_in_transaction()) {
+                try { db->rollback(); } catch (...) {}
+            }
+            throw;
         }
     }
 
@@ -10597,8 +11080,48 @@ void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::erase(manag
 template<typename T>
 void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::clear() {
     if (is_bound() && !link_table_.empty() && db->table_exists(link_table_)) {
-        std::string sql = "DELETE FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE";
-        db->execute(sql, {parent_global_id_});
+        const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+        const bool own_txn = capture_v2 && !db->is_in_transaction();
+        if (own_txn) db->begin_transaction();
+        try {
+            std::vector<std::pair<std::string, std::string>> deleted_links;
+            const std::string fallback_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+            if (capture_v2) {
+                const bool has_scope = db->get_table_info(link_table_).count("scopeKey") > 0;
+                const std::string sel_cols = has_scope ? "globalId, scopeKey" : "globalId";
+                auto rows = db->query("SELECT " + sel_cols + " FROM " + link_table_ +
+                                      " WHERE lhs = ? COLLATE NOCASE",
+                                      {parent_global_id_});
+                for (const auto& r : rows) {
+                    std::string lgid;
+                    std::string sk = fallback_scope;
+                    if (auto it = r.find("globalId"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                        lgid = std::get<std::string>(it->second);
+                    }
+                    if (has_scope) {
+                        if (auto it = r.find("scopeKey"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                            sk = std::get<std::string>(it->second);
+                        }
+                    }
+                    if (!lgid.empty()) deleted_links.emplace_back(std::move(lgid), std::move(sk));
+                }
+            }
+
+            std::string sql = "DELETE FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE";
+            db->execute(sql, {parent_global_id_});
+
+            if (capture_v2) {
+                for (const auto& [lgid, sk] : deleted_links) {
+                    lattice->capture_sync_v2_link_list_erase(link_table_, lgid, parent_global_id_, sk);
+                }
+            }
+            if (own_txn) db->commit();
+        } catch (...) {
+            if (own_txn && db->is_in_transaction()) {
+                try { db->rollback(); } catch (...) {}
+            }
+            throw;
+        }
     }
     cached_objects_.clear();
     loaded_ = false;
@@ -10633,7 +11156,7 @@ const managed<T>& managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>
 
 template<typename T>
 void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::replace_link_at(
-    size_t index, const global_id_t& new_child_global_id) {
+    size_t index, const global_id_t& new_child_global_id, const std::string& new_child_table) {
     if (!is_bound() || parent_global_id_.empty()) return;
 
     load_if_needed();
@@ -10642,18 +11165,71 @@ void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::replace_lin
         throw std::out_of_range("Link list index out of range");
     }
 
-    // Get the old global ID at this position
-    auto linked_ids = get_linked_ids();
-    if (index >= linked_ids.size()) {
-        LOG_ERROR("link_list", "replace_link_at: index %zu >= linked_ids size %zu", index, linked_ids.size());
+    const auto cols = db->get_table_info(link_table_);
+    const bool has_scope = cols.count("scopeKey") > 0;
+    const std::string sel_sql = has_scope
+        ? ("SELECT globalId, rhs, ord, scopeKey FROM " + link_table_ +
+           " WHERE lhs = ? COLLATE NOCASE ORDER BY ord ASC, CASE WHEN ord = '' THEN rowid ELSE 0 END ASC, rhs ASC")
+        : ("SELECT globalId, rhs, ord FROM " + link_table_ +
+           " WHERE lhs = ? COLLATE NOCASE ORDER BY ord ASC, CASE WHEN ord = '' THEN rowid ELSE 0 END ASC, rhs ASC");
+    auto rows = db->query(sel_sql, {parent_global_id_});
+    if (index >= rows.size()) {
+        LOG_ERROR("link_list", "replace_link_at: index %zu >= linked rows size %zu", index, rows.size());
         throw std::out_of_range("Link list index out of range");
     }
-    const auto& old_child_global_id = linked_ids[index];
 
-    // Update the link table: change child_global_id where position matches
-    std::string sql = "UPDATE " + link_table_ +
-                      " SET child_global_id = ? WHERE parent_global_id = ? AND child_global_id = ?";
-    db->execute(sql, {new_child_global_id, parent_global_id_, old_child_global_id});
+    const auto& old_row = rows[index];
+    std::string old_link_gid;
+    std::string old_ord;
+    std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    if (auto it = old_row.find("globalId"); it != old_row.end() && std::holds_alternative<std::string>(it->second)) {
+        old_link_gid = std::get<std::string>(it->second);
+    }
+    if (auto it = old_row.find("ord"); it != old_row.end() && std::holds_alternative<std::string>(it->second)) {
+        old_ord = std::get<std::string>(it->second);
+    }
+    if (has_scope) {
+        if (auto it = old_row.find("scopeKey"); it != old_row.end() && std::holds_alternative<std::string>(it->second)) {
+            effective_scope = std::get<std::string>(it->second);
+        }
+    }
+    if (old_ord.empty()) {
+        old_ord = lattice->next_list_ord(link_table_, parent_global_id_);
+    }
+
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        db->execute("DELETE FROM " + link_table_ + " WHERE globalId = ?", {old_link_gid});
+        if (capture_v2 && !old_link_gid.empty()) {
+            lattice->capture_sync_v2_link_list_erase(link_table_, old_link_gid, parent_global_id_, effective_scope);
+        }
+
+        const std::string new_link_gid = uuid_t::generate().to_string();
+        if (is_virtual_) {
+            db->execute(
+                "INSERT OR IGNORE INTO " + link_table_ +
+                " (globalId, lhs, rhs, rhs_type, scopeKey, ord) VALUES (?, ?, ?, ?, ?, ?)",
+                {new_link_gid, parent_global_id_, new_child_global_id, new_child_table, effective_scope, old_ord});
+        } else {
+            db->execute(
+                "INSERT OR IGNORE INTO " + link_table_ +
+                " (globalId, lhs, rhs, scopeKey, ord) VALUES (?, ?, ?, ?, ?)",
+                {new_link_gid, parent_global_id_, new_child_global_id, effective_scope, old_ord});
+        }
+        if (capture_v2 && db->changes() > 0) {
+            lattice->capture_sync_v2_link_list_insert(
+                link_table_, new_link_gid, parent_global_id_, new_child_global_id,
+                is_virtual_ ? new_child_table : std::string{}, old_ord, effective_scope);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 
     // Invalidate cache so next access reloads
     loaded_ = false;
@@ -10681,8 +11257,19 @@ managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::element_proxy::o
     // Add the new object to the database (inheriting parent's scopeKey)
     const std::string effective_scope = list_->scope_key_.empty()
         ? std::string(kDefaultScopeKey) : list_->scope_key_;
-    auto added = list_->lattice->add(obj, managed<T>::schema(), {}, "", effective_scope);
-    list_->replace_link_at(index_, added.global_id());
+    const bool own_txn = list_->db != nullptr &&
+                         list_->lattice->is_sync_v2_capture_enabled() && !list_->db->is_in_transaction();
+    if (own_txn) list_->db->begin_transaction();
+    try {
+        auto added = list_->lattice->add(obj, managed<T>::schema(), {}, "", effective_scope);
+        list_->replace_link_at(index_, added.global_id(), added.table_name_);
+        if (own_txn) list_->db->commit();
+    } catch (...) {
+        if (own_txn && list_->db->is_in_transaction()) {
+            try { list_->db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 
     return *this;
 }
@@ -10692,7 +11279,7 @@ typename managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::element
 managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::element_proxy::operator=(managed<T>* obj) {
     if (!list_->is_bound() || !obj || !obj->is_managed()) return *this;
 
-    list_->replace_link_at(index_, obj->global_id());
+    list_->replace_link_at(index_, obj->global_id(), obj->table_name_);
 
     return *this;
 }
@@ -11085,6 +11672,7 @@ inline lattice_db::~lattice_db() {
     }
     LOG_INFO("lattice_db", "~dtor: refcount drained (own holds: %d)", _own_holds);
     // 3. Stop all sync threads.
+    clear_sync_v2_bridge();
     teardown_sync();
     LOG_INFO("lattice_db", "~dtor: teardown_sync done");
     // 3b. Retire the read-generation pool (idempotent if close() already
@@ -11322,8 +11910,7 @@ inline void managed<std::vector<uint8_t>>::set_value(const std::vector<uint8_t>&
         ensure_vec0_for_blob(lattice, table_name, column_name, val);
     }
 
-    std::string sql = "UPDATE " + table_name + " SET " + column_name + " = ? WHERE id = ?";
-    db->execute(sql, {val, row_id});
+    update_column_value(val);
 }
 
 // ============================================================================
@@ -11343,16 +11930,30 @@ inline void managed<std::vector<geo_bounds>>::push_back(const geo_bounds& bounds
 
     // Insert into list table with parent's scopeKey
     const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
-    std::string sql = "INSERT INTO " + list_table_ +
-        " (parent_id, scopeKey, minLat, maxLat, minLon, maxLon) VALUES (?, ?, ?, ?, ?, ?)";
-    db->execute(sql, {
-        parent_global_id_,
-        effective_scope,
-        bounds.min_lat,
-        bounds.max_lat,
-        bounds.min_lon,
-        bounds.max_lon
-    });
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        std::string sql = "INSERT INTO " + list_table_ +
+            " (parent_id, scopeKey, minLat, maxLat, minLon, maxLon) VALUES (?, ?, ?, ?, ?, ?)";
+        db->execute(sql, {
+            parent_global_id_,
+            effective_scope,
+            bounds.min_lat,
+            bounds.max_lat,
+            bounds.min_lon,
+            bounds.max_lon
+        });
+        if (capture_v2) {
+            lattice->capture_sync_v2_geo_list_replace(list_table_, parent_global_id_, effective_scope);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 
     // Update cache
     cached_objects_.push_back(bounds);
@@ -11369,17 +11970,32 @@ inline void managed<std::vector<geo_bounds>>::erase(size_t index) {
     load_if_needed();
     if (index >= cached_objects_.size()) return;
 
-    // Get the id of the row to delete
-    std::string sql = "SELECT id FROM " + list_table_ +
-        " WHERE parent_id = ? ORDER BY id LIMIT 1 OFFSET ?";
-    auto rows = db->query(sql, {parent_global_id_, static_cast<int64_t>(index)});
+    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        // Get the id of the row to delete
+        std::string sql = "SELECT id FROM " + list_table_ +
+            " WHERE parent_id = ? ORDER BY id LIMIT 1 OFFSET ?";
+        auto rows = db->query(sql, {parent_global_id_, static_cast<int64_t>(index)});
 
-    if (!rows.empty()) {
-        auto it = rows[0].find("id");
-        if (it != rows[0].end() && std::holds_alternative<int64_t>(it->second)) {
-            int64_t row_id_to_delete = std::get<int64_t>(it->second);
-            db->execute("DELETE FROM " + list_table_ + " WHERE id = ?", {row_id_to_delete});
+        if (!rows.empty()) {
+            auto it = rows[0].find("id");
+            if (it != rows[0].end() && std::holds_alternative<int64_t>(it->second)) {
+                int64_t row_id_to_delete = std::get<int64_t>(it->second);
+                db->execute("DELETE FROM " + list_table_ + " WHERE id = ?", {row_id_to_delete});
+                if (capture_v2) {
+                    lattice->capture_sync_v2_geo_list_replace(list_table_, parent_global_id_, effective_scope);
+                }
+            }
         }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
     }
 
     // Update cache
@@ -11392,9 +12008,24 @@ inline void managed<std::vector<geo_bounds>>::clear() {
         return;
     }
 
-    // Delete all entries for this parent
-    std::string sql = "DELETE FROM " + list_table_ + " WHERE parent_id = ?";
-    db->execute(sql, {parent_global_id_});
+    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    const bool capture_v2 = lattice && lattice->is_sync_v2_capture_enabled();
+    const bool own_txn = capture_v2 && !db->is_in_transaction();
+    if (own_txn) db->begin_transaction();
+    try {
+        // Delete all entries for this parent
+        std::string sql = "DELETE FROM " + list_table_ + " WHERE parent_id = ?";
+        db->execute(sql, {parent_global_id_});
+        if (capture_v2) {
+            lattice->capture_sync_v2_geo_list_replace(list_table_, parent_global_id_, effective_scope);
+        }
+        if (own_txn) db->commit();
+    } catch (...) {
+        if (own_txn && db->is_in_transaction()) {
+            try { db->rollback(); } catch (...) {}
+        }
+        throw;
+    }
 
     // Clear cache
     cached_objects_.clear();

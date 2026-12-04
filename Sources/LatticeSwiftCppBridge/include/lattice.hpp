@@ -770,6 +770,7 @@ private:
         std::vector<sync_v2_ephemeral_observer_entry> ephemeral_observers;
         std::function<void(::lattice::sync_v2_state)> on_state_change;
         std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> on_scope_state;
+        std::function<void(const wire_v2::msg_scope_revoked&)> on_scope_revoked;
         std::function<void(const std::string&)> on_error;
     };
     mutable std::mutex sync_v2_mutex_;
@@ -918,6 +919,12 @@ public:
                                                      uint64_t watermark_seq,
                                                      const char* error_message),
                                     void (*destroy)(void*) = nullptr);
+    void sync_v2_set_on_scope_revoked(void* context,
+                                      void (*callback)(void* ctx,
+                                                       const char* scope_key,
+                                                       int32_t reason,
+                                                       const char* message),
+                                      void (*destroy)(void*) = nullptr);
     void sync_v2_set_on_error(void* context,
                               void (*callback)(void* ctx, const char* error, int64_t len),
                               void (*destroy)(void*) = nullptr);
@@ -4117,6 +4124,14 @@ public:
                                                      const char* error_message),
                                     void (*destroy)(void*) = nullptr) const {
         sealed([&] { impl().sync_v2_set_on_scope_state(context, callback, destroy); });
+    }
+    void sync_v2_set_on_scope_revoked(void* context,
+                                      void (*callback)(void* ctx,
+                                                       const char* scope_key,
+                                                       int32_t reason,
+                                                       const char* message),
+                                      void (*destroy)(void*) = nullptr) const {
+        sealed([&] { impl().sync_v2_set_on_scope_revoked(context, callback, destroy); });
     }
     void sync_v2_set_on_error(void* context,
                               void (*callback)(void* ctx, const char* error, int64_t len),

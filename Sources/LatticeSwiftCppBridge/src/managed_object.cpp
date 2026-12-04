@@ -8,7 +8,7 @@ void managed<swift_dynamic_object>::set_nil(const std::string& name) {
     }
     const auto& property_desc = this->properties_.at(name);
     
-    if (property_desc.kind == property_kind::link) {
+    if (property_desc.kind == property_kind::link || property_desc.kind == property_kind::virtual_link) {
         managed<swift_dynamic_object *> m;
         m.assign(this->db_,
                  this->lattice_,
@@ -17,6 +17,11 @@ void managed<swift_dynamic_object>::set_nil(const std::string& name) {
         auto base = static_cast<model_base>(*this);
         m.bind_to_parent(&base, property_desc);
         m = nullptr;
+    } else if (property_desc.kind == property_kind::primitive && property_desc.is_geo_bounds) {
+        managed<std::optional<geo_bounds>> m;
+        auto base = static_cast<model_base>(*this);
+        m.bind_to_parent(&base, property_desc);
+        m.set_nil();
     } else {
         managed<std::optional<std::string>> m;
         m.assign(this->db_,

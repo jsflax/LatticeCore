@@ -202,21 +202,35 @@ void append_value_columns(
     const std::unordered_map<std::string, std::string>& table_cols,
     std::vector<std::string>& sql_cols,
     std::vector<column_value_t>& sql_params) {
-    if (val.tag() == wire_v2::value_tag::geo_bounds_val &&
+    const bool has_geo_cols =
         table_cols.count(col_name + "_minLat") &&
         table_cols.count(col_name + "_maxLat") &&
         table_cols.count(col_name + "_minLon") &&
-        table_cols.count(col_name + "_maxLon")) {
-        const auto& g = std::get<geo_bounds>(val.storage);
-        sql_cols.push_back(col_name + "_minLat");
-        sql_params.push_back(g.min_lat);
-        sql_cols.push_back(col_name + "_maxLat");
-        sql_params.push_back(g.max_lat);
-        sql_cols.push_back(col_name + "_minLon");
-        sql_params.push_back(g.min_lon);
-        sql_cols.push_back(col_name + "_maxLon");
-        sql_params.push_back(g.max_lon);
-        return;
+        table_cols.count(col_name + "_maxLon");
+    if (has_geo_cols) {
+        if (val.tag() == wire_v2::value_tag::geo_bounds_val) {
+            const auto& g = std::get<geo_bounds>(val.storage);
+            sql_cols.push_back(col_name + "_minLat");
+            sql_params.push_back(g.min_lat);
+            sql_cols.push_back(col_name + "_maxLat");
+            sql_params.push_back(g.max_lat);
+            sql_cols.push_back(col_name + "_minLon");
+            sql_params.push_back(g.min_lon);
+            sql_cols.push_back(col_name + "_maxLon");
+            sql_params.push_back(g.max_lon);
+            return;
+        }
+        if (val.is_null() && !table_cols.count(col_name)) {
+            sql_cols.push_back(col_name + "_minLat");
+            sql_params.push_back(nullptr);
+            sql_cols.push_back(col_name + "_maxLat");
+            sql_params.push_back(nullptr);
+            sql_cols.push_back(col_name + "_minLon");
+            sql_params.push_back(nullptr);
+            sql_cols.push_back(col_name + "_maxLon");
+            sql_params.push_back(nullptr);
+            return;
+        }
     }
     if (table_cols.count(col_name)) {
         sql_cols.push_back(col_name);
@@ -259,6 +273,11 @@ void schema_intern_map::rebuild_local_ids() {
                   return a.name < b.name;
               });
     for (auto& t : tables_) {
+        // Reserve col_id == 0 for system `scopeKey` so user columns start at 1.
+        t.columns.erase(
+            std::remove_if(t.columns.begin(), t.columns.end(),
+                           [](const sync_v2_column_schema& c) { return c.name == "scopeKey"; }),
+            t.columns.end());
         std::sort(t.columns.begin(), t.columns.end(),
                   [](const sync_v2_column_schema& a, const sync_v2_column_schema& b) {
                       return a.name < b.name;
@@ -292,6 +311,7 @@ void schema_intern_map::apply_server_map(const std::vector<wire_v2::intern_table
         local_to_server_tid_[local_tid] = st.table_id;
         server_to_local_tid_[st.table_id] = local_tid;
         for (const auto& sc : st.columns) {
+            if (sc.col_id == kScopeKeyColId || sc.col_name == "scopeKey") continue;
             const uint64_t local_cid = local_col_id(st.table_name, sc.col_name);
             if (local_cid == 0) continue;
             local_to_server_cid_[local_tid][local_cid] = sc.col_id;
@@ -352,6 +372,9 @@ const sync_v2_table_schema* schema_intern_map::table_by_local_id(uint64_t local_
 
 std::optional<std::string> schema_intern_map::col_name_by_local_id(uint64_t local_table_id,
                                                                    uint64_t local_col_id) const {
+    if (local_col_id == kScopeKeyColId) {
+        return table_by_local_id(local_table_id) ? std::optional<std::string>{"scopeKey"} : std::nullopt;
+    }
     auto tit = local_col_id_to_name_.find(local_table_id);
     if (tit == local_col_id_to_name_.end()) return std::nullopt;
     auto cit = tit->second.find(local_col_id);
@@ -367,6 +390,7 @@ std::optional<std::string> schema_intern_map::col_name_by_server_id(uint64_t ser
                                                                     uint64_t server_col_id) const {
     const uint64_t ltid = local_table_id_for_server(server_table_id);
     if (ltid == 0) return std::nullopt;
+    if (server_col_id == kScopeKeyColId) return std::string{"scopeKey"};
     const uint64_t lcid = local_col_id_for_server(server_table_id, server_col_id);
     if (lcid == 0) return std::nullopt;
     return col_name_by_local_id(ltid, lcid);
@@ -382,6 +406,12 @@ uint64_t schema_intern_map::server_table_id_for_local(uint64_t local_tid) const 
 }
 
 uint64_t schema_intern_map::server_col_id_for_local(uint64_t local_tid, uint64_t local_cid) const {
+    if (local_cid == kScopeKeyColId) {
+        if (has_server_map_ && local_to_server_tid_.find(local_tid) == local_to_server_tid_.end()) {
+            throw wire_v2::wire_error("unmapped local table_id for server: " + std::to_string(local_tid));
+        }
+        return kScopeKeyColId;
+    }
     if (!has_server_map_) return local_cid;
     auto tit = local_to_server_cid_.find(local_tid);
     if (tit != local_to_server_cid_.end()) {
@@ -399,6 +429,7 @@ uint64_t schema_intern_map::local_table_id_for_server(uint64_t server_tid) const
 }
 
 uint64_t schema_intern_map::local_col_id_for_server(uint64_t server_tid, uint64_t server_cid) const {
+    if (server_cid == kScopeKeyColId) return kScopeKeyColId;
     if (!has_server_map_) return server_cid;
     auto tit = server_to_local_cid_.find(server_tid);
     if (tit == server_to_local_cid_.end()) return 0;
@@ -436,6 +467,7 @@ std::vector<wire_v2::instruction> schema_intern_map::remap_to_local(
                 return ltid;
             },
             [&](uint64_t stid, uint64_t scid) {
+                if (scid == kScopeKeyColId) return kScopeKeyColId;
                 const uint64_t lcid = local_col_id_for_server(stid, scid);
                 if (lcid == 0) {
                     throw wire_v2::wire_error("unknown server col_id: table=" +
@@ -663,6 +695,9 @@ int64_t outbox_v2::enqueue(database& db,
                         using namespace wire_v2;
                         if (incoming.opcode() == instr_opcode::update_columns) {
                             const auto& upd = std::get<instr_update_columns>(incoming.payload);
+                            const bool touches_scope_key = std::any_of(
+                                upd.columns.begin(), upd.columns.end(),
+                                [](const col_mutation& cm) { return cm.col_id == schema_intern_map::kScopeKeyColId; });
                             bool merged_in_place = false;
                             for (auto it = merged.rbegin(); it != merged.rend(); ++it) {
                                 if (it->opcode() == instr_opcode::update_columns) {
@@ -675,15 +710,19 @@ int64_t outbox_v2::enqueue(database& db,
                                 } else if (it->opcode() == instr_opcode::insert_object) {
                                     auto& prev = std::get<instr_insert_object>(it->payload);
                                     if (prev.table_id == upd.table_id && prev.global_id == upd.global_id) {
-                                        merge_column_mutations(prev.columns, upd.columns);
-                                        merged_in_place = true;
+                                        if (!touches_scope_key) {
+                                            merge_column_mutations(prev.columns, upd.columns);
+                                            merged_in_place = true;
+                                        }
                                         break;
                                     }
                                 } else if (it->opcode() == instr_opcode::scope_enter) {
                                     auto& prev = std::get<instr_scope_enter>(it->payload);
                                     if (prev.table_id == upd.table_id && prev.global_id == upd.global_id) {
-                                        merge_column_mutations(prev.columns, upd.columns);
-                                        merged_in_place = true;
+                                        if (!touches_scope_key) {
+                                            merge_column_mutations(prev.columns, upd.columns);
+                                            merged_in_place = true;
+                                        }
                                         break;
                                     }
                                 } else if (it->opcode() == instr_opcode::erase_object) {
@@ -723,6 +762,44 @@ int64_t outbox_v2::enqueue(database& db,
                                     if (prev.link_table_id == sl.link_table_id && prev.lhs == sl.lhs) {
                                         if (hlc_stamp{sl.hlc, sl.actor_hash} >= hlc_stamp{prev.hlc, prev.actor_hash}) {
                                             prev = sl;
+                                        }
+                                        replaced = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!replaced) {
+                                merged.push_back(incoming);
+                            }
+                        } else if (incoming.opcode() == instr_opcode::geo_list_replace) {
+                            const auto& gl = std::get<instr_geo_list_replace>(incoming.payload);
+                            bool replaced = false;
+                            for (auto it = merged.rbegin(); it != merged.rend(); ++it) {
+                                if (it->opcode() == instr_opcode::geo_list_replace) {
+                                    auto& prev = std::get<instr_geo_list_replace>(it->payload);
+                                    if (prev.geo_table_id == gl.geo_table_id &&
+                                        prev.owner_global_id == gl.owner_global_id) {
+                                        if (hlc_stamp{gl.hlc, gl.actor_hash} >= hlc_stamp{prev.hlc, prev.actor_hash}) {
+                                            prev = gl;
+                                        }
+                                        replaced = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!replaced) {
+                                merged.push_back(incoming);
+                            }
+                        } else if (incoming.opcode() == instr_opcode::union_upsert) {
+                            const auto& uu = std::get<instr_union_upsert>(incoming.payload);
+                            bool replaced = false;
+                            for (auto it = merged.rbegin(); it != merged.rend(); ++it) {
+                                if (it->opcode() == instr_opcode::union_upsert) {
+                                    auto& prev = std::get<instr_union_upsert>(it->payload);
+                                    if (prev.union_table_id == uu.union_table_id &&
+                                        prev.global_id == uu.global_id) {
+                                        if (hlc_stamp{uu.hlc, uu.actor_hash} >= hlc_stamp{prev.hlc, prev.actor_hash}) {
+                                            prev = uu;
                                         }
                                         replaced = true;
                                         break;
@@ -912,18 +989,36 @@ bool sync_v2_applier::apply_instruction(database& db,
             std::vector<column_value_t> sql_params;
             sql_cols.push_back("globalId");
             sql_params.push_back(gid_str);
+            size_t scope_slot = std::string::npos;
             if (table_cols.count("scopeKey")) {
+                scope_slot = sql_cols.size();
                 sql_cols.push_back("scopeKey");
                 sql_params.push_back(scope_key);
             }
 
             meta.created = incoming_create;
             meta.col_hlcs.clear();
+            bool saw_scope_col = false;
             for (const auto& c : columns) {
                 const std::string col_name = resolve_col(tid, c.col_id);
-                append_value_columns(col_name, c.value, table_cols, sql_cols, sql_params);
                 const hlc_stamp effective = c.stamp().is_zero() ? incoming_create : c.stamp();
+                if (col_name == "scopeKey") {
+                    if (scope_slot != std::string::npos) {
+                        if (const auto* s = std::get_if<std::string>(&c.value.storage); s && !s->empty()) {
+                            sql_params[scope_slot] = *s;
+                        }
+                        if (!saw_scope_col || effective > meta.column_stamp("scopeKey")) {
+                            meta.col_hlcs["scopeKey"] = effective;
+                            saw_scope_col = true;
+                        }
+                    }
+                    continue;
+                }
+                append_value_columns(col_name, c.value, table_cols, sql_cols, sql_params);
                 meta.col_hlcs[col_name] = effective;
+            }
+            if (!saw_scope_col && scope_slot != std::string::npos && force_scope_update) {
+                meta.col_hlcs["scopeKey"] = incoming_create;
             }
 
             std::ostringstream sql;
@@ -951,8 +1046,10 @@ bool sync_v2_applier::apply_instruction(database& db,
 
         std::vector<std::string> set_cols;
         std::vector<column_value_t> set_params;
+        size_t scope_set_slot = std::string::npos;
         if (force_scope_update && table_cols.count("scopeKey")) {
             if (incoming_create >= meta.column_stamp("scopeKey")) {
+                scope_set_slot = set_cols.size();
                 set_cols.push_back("scopeKey");
                 set_params.push_back(scope_key);
                 meta.col_hlcs["scopeKey"] = incoming_create;
@@ -963,6 +1060,23 @@ bool sync_v2_applier::apply_instruction(database& db,
         for (const auto& c : columns) {
             const std::string col_name = resolve_col(tid, c.col_id);
             const hlc_stamp incoming = c.stamp().is_zero() ? incoming_create : c.stamp();
+            if (col_name == "scopeKey") {
+                if (!table_cols.count("scopeKey")) continue;
+                const auto* s = std::get_if<std::string>(&c.value.storage);
+                if (!s || s->empty()) continue;
+                if (incoming > meta.column_stamp("scopeKey") && incoming > meta.deleted) {
+                    if (scope_set_slot != std::string::npos) {
+                        set_params[scope_set_slot] = *s;
+                    } else {
+                        scope_set_slot = set_cols.size();
+                        set_cols.push_back("scopeKey");
+                        set_params.push_back(*s);
+                    }
+                    meta.col_hlcs["scopeKey"] = incoming;
+                    changed = true;
+                }
+                continue;
+            }
             if (incoming > meta.column_stamp(col_name) && incoming > meta.deleted) {
                 append_value_columns(col_name, c.value, table_cols, set_cols, set_params);
                 meta.col_hlcs[col_name] = incoming;
@@ -1011,11 +1125,29 @@ bool sync_v2_applier::apply_instruction(database& db,
             const auto table_cols = db.get_table_info(table.name);
             std::vector<std::string> set_cols;
             std::vector<column_value_t> set_params;
+            size_t scope_set_slot = std::string::npos;
             bool changed = false;
 
             for (const auto& c : v.columns) {
                 const std::string col_name = resolve_col(v.table_id, c.col_id);
                 const hlc_stamp incoming = c.stamp();
+                if (col_name == "scopeKey") {
+                    if (!table_cols.count("scopeKey")) continue;
+                    const auto* s = std::get_if<std::string>(&c.value.storage);
+                    if (!s || s->empty()) continue;
+                    if (incoming > meta.column_stamp("scopeKey") && incoming > meta.deleted) {
+                        if (scope_set_slot != std::string::npos) {
+                            set_params[scope_set_slot] = *s;
+                        } else {
+                            scope_set_slot = set_cols.size();
+                            set_cols.push_back("scopeKey");
+                            set_params.push_back(*s);
+                        }
+                        meta.col_hlcs["scopeKey"] = incoming;
+                        changed = true;
+                    }
+                    continue;
+                }
                 if (incoming > meta.column_stamp(col_name) && incoming > meta.deleted) {
                     append_value_columns(col_name, c.value, table_cols, set_cols, set_params);
                     meta.col_hlcs[col_name] = incoming;
@@ -1250,7 +1382,9 @@ bool sync_v2_applier::apply_instruction(database& db,
                 cols.push_back("case_tag");
                 params.push_back(v.case_tag);
             }
+            size_t scope_slot = std::string::npos;
             if (table_cols.count("scopeKey")) {
+                scope_slot = cols.size();
                 cols.push_back("scopeKey");
                 params.push_back(scope_key);
             }
@@ -1259,6 +1393,15 @@ bool sync_v2_applier::apply_instruction(database& db,
             meta.col_hlcs.clear();
             for (const auto& f : v.fields) {
                 const std::string col_name = resolve_col(v.union_table_id, f.col_id);
+                if (col_name == "scopeKey") {
+                    if (scope_slot != std::string::npos) {
+                        if (const auto* s = std::get_if<std::string>(&f.value.storage); s && !s->empty()) {
+                            params[scope_slot] = *s;
+                        }
+                        meta.col_hlcs["scopeKey"] = f.stamp().is_zero() ? incoming : f.stamp();
+                    }
+                    continue;
+                }
                 append_value_columns(col_name, f.value, table_cols, cols, params);
                 meta.col_hlcs[col_name] = f.stamp().is_zero() ? incoming : f.stamp();
             }
@@ -1473,6 +1616,64 @@ void sync_v2_applier::evict_scope_local(database& db,
 }
 
 // ============================================================================
+// Sync v2 Local Write Capture Bridge
+// ============================================================================
+
+struct sync_v2_capture_bridge {
+    std::shared_ptr<const schema_intern_map> local_schema;
+    std::shared_ptr<hlc_clock> clock;
+
+    std::mutex owner_mutex;
+    std::condition_variable owner_cv;
+    synchronizer_v2* sync = nullptr;
+    std::vector<std::thread::id> nudge_threads;
+
+    void detach_owner() {
+        const auto self_tid = std::this_thread::get_id();
+        std::unique_lock<std::mutex> lock(owner_mutex);
+        sync = nullptr;
+        owner_cv.wait(lock, [&] {
+            return std::all_of(nudge_threads.begin(), nudge_threads.end(),
+                               [&](const std::thread::id& id) { return id == self_tid; });
+        });
+    }
+
+    void nudge_upload() {
+        const auto self_tid = std::this_thread::get_id();
+        synchronizer_v2* target = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(owner_mutex);
+            if (!sync) return;
+            if (std::find(nudge_threads.begin(), nudge_threads.end(), self_tid) != nudge_threads.end()) {
+                return;  // Avoid re-entrant upload nudge on same thread
+            }
+            target = sync;
+            nudge_threads.push_back(self_tid);
+        }
+        struct release_guard {
+            sync_v2_capture_bridge* self;
+            std::thread::id tid;
+            ~release_guard() {
+                std::lock_guard<std::mutex> lock(self->owner_mutex);
+                auto it = std::find(self->nudge_threads.begin(), self->nudge_threads.end(), tid);
+                if (it != self->nudge_threads.end()) {
+                    self->nudge_threads.erase(it);
+                }
+                self->owner_cv.notify_all();
+            }
+        } guard{this, self_tid};
+
+        if (target->is_ready()) {
+            try {
+                target->upload_pending();
+            } catch (...) {
+                // Pending outbox rows remain safely persisted in SQLite for retry.
+            }
+        }
+    }
+};
+
+// ============================================================================
 // synchronizer_v2 State Machine
 // ============================================================================
 
@@ -1484,8 +1685,9 @@ synchronizer_v2::synchronizer_v2(database& db,
     , schema_(std::move(schema))
     , config_(std::move(config))
     , transport_(std::move(transport))
-    , clock_(config_.actor_hash != 0 ? config_.actor_hash : hlc_actor_hash(config_.client_id),
-             config_.wall_clock)
+    , clock_(std::make_shared<hlc_clock>(
+          config_.actor_hash != 0 ? config_.actor_hash : hlc_actor_hash(config_.client_id),
+          config_.wall_clock))
     , negotiated_max_frame_bytes_(std::min(config_.max_frame_bytes, wire_v2::kMaxUncompressedFrameBytes))
     , negotiated_intern_(config_.enable_intern) {
     ensure_sync_v2_tables(db_);
@@ -1510,9 +1712,21 @@ synchronizer_v2::synchronizer_v2(lattice_db& owner,
                                  std::unique_ptr<sync_transport> transport)
     : synchronizer_v2(owner.db(), std::move(schema), std::move(config), std::move(transport)) {
     owner_db_ = &owner;
+    auto local_schema_copy = std::make_shared<schema_intern_map>(schema_.tables());
+    capture_bridge_ = std::make_shared<sync_v2_capture_bridge>();
+    capture_bridge_->local_schema = std::move(local_schema_copy);
+    capture_bridge_->clock = clock_;
+    capture_bridge_->sync = this;
+    owner_db_->attach_sync_v2_bridge(capture_bridge_);
 }
 
 synchronizer_v2::~synchronizer_v2() {
+    if (capture_bridge_) {
+        if (owner_db_) {
+            owner_db_->detach_sync_v2_bridge(capture_bridge_);
+        }
+        capture_bridge_->detach_owner();
+    }
     disconnect();
     if (transport_) {
         transport_->set_on_open(nullptr);
@@ -1659,13 +1873,14 @@ int64_t synchronizer_v2::enqueue_local_tx(const std::string& scope_key,
                                           bool apply_locally) {
     if (instructions.empty()) return 0;
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    const auto stamp = clock_.tick_local();
+    const auto stamp = clock_->tick_local();
 
     const bool own_txn = !db_.is_in_transaction();
     if (own_txn) db_.begin_transaction();
     int64_t tx_id = 0;
     try {
         if (apply_locally) {
+            lattice_db::sync_v2_capture_suppress_guard suppress_capture;
             sync_v2_applier::apply_batch(db_, schema_, scope_key, instructions, false);
         }
         tx_id = outbox_v2::enqueue(db_, scope_key, stamp.raw, instructions);
@@ -1692,7 +1907,7 @@ size_t synchronizer_v2::upload_pending() {
         msg.tx_id = static_cast<uint64_t>(entry.tx_id);
         msg.scope_key = entry.scope_key;
         msg.tx_hlc = entry.hlc;
-        msg.origin_actor = clock_.actor_hash();
+        msg.origin_actor = clock_->actor_hash();
         msg.instructions = schema_.remap_to_server(entry.instructions);
 
         wire_v2::frame f;
@@ -1761,9 +1976,9 @@ void synchronizer_v2::send_hello() {
     hello.mode = config_.auth_mode;
     hello.auth_token = (config_.auth_mode == wire_v2::auth_mode::bearer) ? config_.auth_token : "";
     hello.client_id = config_.client_id;
-    hello.actor_hash = clock_.actor_hash();
+    hello.actor_hash = clock_->actor_hash();
     hello.schema_digest = config_.schema_digest;
-    hello.client_hlc = clock_.now_raw();
+    hello.client_hlc = clock_->now_raw();
     hello.capability_flags = wire_v2::kCapEphemeral |
                              (config_.enable_intern ? wire_v2::kCapIntern : 0) |
                              ((config_.enable_zstd && config_.compression.compress) ? wire_v2::kCapZstd : 0);
@@ -1873,7 +2088,7 @@ void synchronizer_v2::on_transport_close(int /*code*/, const std::string& /*reas
 void synchronizer_v2::handle_hello_ack(const wire_v2::msg_hello_ack& msg) {
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
-        clock_.observe_remote(msg.server_hlc);
+        clock_->observe_remote(msg.server_hlc);
         negotiated_zstd_ = (msg.negotiated_flags & wire_v2::kCapZstd) != 0;
         negotiated_intern_ = (msg.negotiated_flags & wire_v2::kCapIntern) != 0;
         if (msg.max_frame_bytes >= wire_v2::kFrameHeaderBytes) {
@@ -1941,7 +2156,7 @@ void synchronizer_v2::handle_sub_ack(const wire_v2::msg_sub_ack& msg) {
 
 void synchronizer_v2::handle_bootstrap_begin(const wire_v2::msg_bootstrap_begin& msg) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    clock_.observe_remote(msg.snapshot_hlc);
+    clock_->observe_remote(msg.snapshot_hlc);
     bootstrap_buffer buf;
     buf.scope_key = msg.scope_key;
     buf.watermark_seq = msg.watermark_seq;
@@ -2143,6 +2358,7 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
             }
         };
 
+        lattice_db::sync_v2_capture_suppress_guard suppress_capture;
         transaction txn(db_);
         sync_control_suppress_guard suppress(db_, owner_db_ != nullptr);
         if (owner_db_) {
@@ -2216,7 +2432,7 @@ void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
     size_t applied_count = 0;
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
-        clock_.observe_remote(msg.tx_hlc);
+        clock_->observe_remote(msg.tx_hlc);
 
         // If a bootstrap is currently in flight for this scope, buffer live
         // STREAM_TX messages past the snapshot watermark so BOOTSTRAP_END
@@ -2229,6 +2445,7 @@ void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
             return;
         }
 
+        lattice_db::sync_v2_capture_suppress_guard suppress_capture;
         transaction txn(db_);
         int64_t audit_before = 0;
         const bool mark_remote_audit = (owner_db_ != nullptr) && db_.table_exists("AuditLog");
@@ -2271,7 +2488,7 @@ void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
 void synchronizer_v2::handle_ack(const wire_v2::msg_ack& msg) {
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
-        clock_.observe_remote(msg.server_hlc);
+        clock_->observe_remote(msg.server_hlc);
 
         transaction txn(db_);
         // Immediately truncate outbox rows <= acked_tx_id for this scope (0 rows at rest on ACK!)
@@ -2335,6 +2552,23 @@ void synchronizer_v2::handle_scope_revoked(const wire_v2::msg_scope_revoked& msg
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         desired_scopes_.erase(msg.scope_key);
         active_bootstraps_.erase(msg.scope_key);
+
+        std::set<std::string> affected_model_tables;
+        if (owner_db_) {
+            for (const auto& t : schema_.tables()) {
+                if (t.kind != wire_v2::table_kind::model || !db_.table_exists(t.name)) continue;
+                const auto cols = db_.get_table_info(t.name);
+                if (!cols.count("scopeKey")) continue;
+                auto existing = db_.query(
+                    "SELECT 1 FROM " + quote_ident(t.name) + " WHERE scopeKey = ? LIMIT 1",
+                    {msg.scope_key});
+                if (!existing.empty()) {
+                    affected_model_tables.insert(t.name);
+                }
+            }
+        }
+
+        lattice_db::sync_v2_capture_suppress_guard suppress_capture;
         transaction txn(db_);
         if (owner_db_) {
             owner_db_->evict_scope(msg.scope_key);
@@ -2343,6 +2577,21 @@ void synchronizer_v2::handle_scope_revoked(const wire_v2::msg_scope_revoked& msg
         }
         // Drop any pending outbox rows for revoked scope
         db_.execute("DELETE FROM _lattice_sync_outbox_v2 WHERE scope_key = ?", {msg.scope_key});
+
+        // Emit ONE compact header-ring wake row per affected model table so
+        // cross-process peers and cached Results / observers invalidate immediately.
+        if (owner_db_ &&
+            owner_db_->config().local_history.mode != local_history_mode::none &&
+            db_.table_exists("AuditLog")) {
+            for (const auto& model_table : affected_model_tables) {
+                db_.execute(
+                    "INSERT INTO AuditLog(tableName, operation, rowId, globalRowId, "
+                    "changedFields, changedFieldsNames, isFromRemote, isSynchronized) "
+                    "VALUES (?, 'UPDATE', 0, '', '{}', '', 1, 1)",
+                    {model_table});
+            }
+        }
+
         txn.commit();
     }
 
@@ -2367,7 +2616,7 @@ void synchronizer_v2::handle_ephemeral_delta(const wire_v2::msg_ephemeral_delta&
 void synchronizer_v2::handle_pong(const wire_v2::msg_pong& msg) {
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
-        clock_.observe_remote(msg.server_hlc);
+        clock_->observe_remote(msg.server_hlc);
     }
     on_pong_fn cb;
     {
@@ -2429,6 +2678,837 @@ void synchronizer_v2::set_on_pong(on_pong_fn fn) {
 void synchronizer_v2::set_on_error(on_error_fn fn) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     on_error_ = std::move(fn);
+}
+
+// ============================================================================
+// lattice_db Local Write Capture -> `_lattice_sync_outbox_v2`
+// ============================================================================
+
+namespace {
+
+wire_v2::wire_value column_value_to_wire_value(const column_value_t& val,
+                                               const sync_v2_column_schema* col_schema) {
+    if (std::holds_alternative<std::nullptr_t>(val)) {
+        return wire_v2::wire_value(nullptr);
+    }
+    if (col_schema) {
+        if (col_schema->is_vector) {
+            if (const auto* blob = std::get_if<std::vector<uint8_t>>(&val)) {
+                if (blob->size() % sizeof(float) == 0) {
+                    wire_v2::float32_vec vec;
+                    vec.values.resize(blob->size() / sizeof(float));
+                    if (!blob->empty()) {
+                        std::memcpy(vec.values.data(), blob->data(), blob->size());
+                    }
+                    return wire_v2::wire_value(std::move(vec));
+                }
+            }
+        } else if (col_schema->is_timestamp) {
+            if (const auto* d = std::get_if<double>(&val)) {
+                return wire_v2::wire_value(wire_v2::timestamp_f64{*d});
+            }
+            if (const auto* i = std::get_if<int64_t>(&val)) {
+                return wire_v2::wire_value(wire_v2::timestamp_f64{static_cast<double>(*i)});
+            }
+        } else if (col_schema->is_uuid) {
+            if (const auto* s = std::get_if<std::string>(&val)) {
+                const auto u = uuid_t::from_string(*s);
+                if (!u.is_nil() || *s == "00000000-0000-0000-0000-000000000000") {
+                    return wire_v2::wire_value(u);
+                }
+            }
+        }
+    }
+    return wire_v2::wire_value::from_column_value(val);
+}
+
+const sync_v2_column_schema* find_column_schema(const sync_v2_table_schema& tbl,
+                                                const std::string& col_name) {
+    for (const auto& c : tbl.columns) {
+        if (c.name == col_name) return &c;
+    }
+    return nullptr;
+}
+
+bool extract_double_value(const column_value_t& v, double& out) {
+    if (const auto* d = std::get_if<double>(&v)) {
+        out = *d;
+        return true;
+    }
+    if (const auto* i = std::get_if<int64_t>(&v)) {
+        out = static_cast<double>(*i);
+        return true;
+    }
+    return false;
+}
+
+wire_v2::instruction build_insert_object_instruction(
+    const sync_v2_table_schema& tbl,
+    const schema_intern_map& local_schema,
+    uint64_t tid,
+    const uuid_t& gid,
+    const std::string& scope_key,
+    const std::vector<std::pair<std::string, column_value_t>>& values,
+    const hlc_stamp& stamp,
+    row_hlc_meta& out_meta) {
+    std::unordered_map<std::string, const column_value_t*> val_map;
+    val_map.reserve(values.size());
+    for (const auto& [k, v] : values) {
+        val_map[k] = &v;
+    }
+
+    wire_v2::instr_insert_object ins;
+    ins.table_id = tid;
+    ins.global_id = gid;
+    ins.insert_hlc = stamp.raw;
+    ins.actor_hash = stamp.actor_hash;
+
+    out_meta.created = stamp;
+    out_meta.deleted = hlc_stamp{};
+    out_meta.col_hlcs.clear();
+
+    // Emit reserved system column col_id == 0 ("scopeKey") explicitly.
+    ins.columns.push_back(wire_v2::col_mutation{
+        schema_intern_map::kScopeKeyColId,
+        wire_v2::wire_value(scope_key),
+        stamp.raw,
+        stamp.actor_hash,
+    });
+    out_meta.col_hlcs["scopeKey"] = stamp;
+
+    for (const auto& col : tbl.columns) {
+        if (col.name == "id" || col.name == "globalId" || col.name == "scopeKey") continue;
+        const uint64_t cid = local_schema.local_col_id(tbl.name, col.name);
+        if (cid == 0) continue;
+
+        if (col.is_geo_bounds) {
+            auto it_min_lat = val_map.find(col.name + "_minLat");
+            auto it_max_lat = val_map.find(col.name + "_maxLat");
+            auto it_min_lon = val_map.find(col.name + "_minLon");
+            auto it_max_lon = val_map.find(col.name + "_maxLon");
+            if (it_min_lat != val_map.end() && it_max_lat != val_map.end() &&
+                it_min_lon != val_map.end() && it_max_lon != val_map.end()) {
+                double min_lat = 0.0, max_lat = 0.0, min_lon = 0.0, max_lon = 0.0;
+                if (extract_double_value(*it_min_lat->second, min_lat) &&
+                    extract_double_value(*it_max_lat->second, max_lat) &&
+                    extract_double_value(*it_min_lon->second, min_lon) &&
+                    extract_double_value(*it_max_lon->second, max_lon)) {
+                    ins.columns.push_back(wire_v2::col_mutation{
+                        cid,
+                        wire_v2::wire_value(geo_bounds{min_lat, max_lat, min_lon, max_lon}),
+                        stamp.raw,
+                        stamp.actor_hash,
+                    });
+                    out_meta.col_hlcs[col.name] = stamp;
+                } else if (std::holds_alternative<std::nullptr_t>(*it_min_lat->second)) {
+                    ins.columns.push_back(wire_v2::col_mutation{
+                        cid, wire_v2::wire_value(nullptr), stamp.raw, stamp.actor_hash,
+                    });
+                    out_meta.col_hlcs[col.name] = stamp;
+                }
+            }
+            continue;
+        }
+
+        auto vit = val_map.find(col.name);
+        if (vit == val_map.end()) continue;
+        ins.columns.push_back(wire_v2::col_mutation{
+            cid,
+            column_value_to_wire_value(*vit->second, &col),
+            stamp.raw,
+            stamp.actor_hash,
+        });
+        out_meta.col_hlcs[col.name] = stamp;
+    }
+
+    return wire_v2::instruction{std::move(ins)};
+}
+
+std::string normalize_scope_key(const std::string& scope_key) {
+    return scope_key.empty() ? std::string(kDefaultScopeKey) : scope_key;
+}
+
+}  // namespace
+
+void lattice_db::attach_sync_v2_bridge(std::shared_ptr<sync_v2_capture_bridge> bridge) {
+    std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+    sync_v2_bridge_ = std::move(bridge);
+    has_sync_v2_bridge_.store(sync_v2_bridge_ != nullptr, std::memory_order_release);
+}
+
+void lattice_db::detach_sync_v2_bridge(const std::shared_ptr<sync_v2_capture_bridge>& bridge) {
+    std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+    if (sync_v2_bridge_ == bridge) {
+        sync_v2_bridge_.reset();
+        has_sync_v2_bridge_.store(false, std::memory_order_release);
+    }
+}
+
+void lattice_db::clear_sync_v2_bridge() noexcept {
+    std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+    sync_v2_bridge_.reset();
+    has_sync_v2_bridge_.store(false, std::memory_order_release);
+}
+
+bool lattice_db::is_sync_v2_capture_enabled() const {
+    if (!has_sync_v2_bridge_.load(std::memory_order_acquire)) return false;
+    if (tls_suppress_sync_v2_capture_ || tls_evicting_scope_) return false;
+    if (applying_remote_changes_.load(std::memory_order_acquire)) return false;
+    if (closed_.load(std::memory_order_acquire) || config_.read_only) return false;
+    if (read_sync_disabled_flag() != 0) return false;
+    return true;
+}
+
+void lattice_db::nudge_sync_v2_upload() {
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (bridge) {
+        bridge->nudge_upload();
+    }
+}
+
+std::string lattice_db::midpoint_list_ord(std::string_view prev_ord, std::string_view next_ord) {
+    // Strip any non-canonical trailing '0' from upper bound if legacy data exists.
+    std::string next_clean(next_ord);
+    while (!next_clean.empty() && next_clean.back() == '0') {
+        next_clean.pop_back();
+    }
+    if (next_clean.empty()) {
+        if (prev_ord.empty()) return next_ord_key("");
+        return fractional_index::midpoint(prev_ord, "");
+    }
+    if (!prev_ord.empty() && !(prev_ord < next_clean)) {
+        return next_ord_key(std::string(prev_ord));
+    }
+    return fractional_index::midpoint(prev_ord, next_clean);
+}
+
+void lattice_db::capture_sync_v2_insert(
+    const std::string& table_name,
+    const std::string& global_id,
+    const std::string& scope_key,
+    const std::vector<std::pair<std::string, column_value_t>>& values) {
+    if (!is_sync_v2_capture_enabled() || global_id.empty()) return;
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t tid = schema.local_table_id(table_name);
+    const auto* tbl = schema.table_by_local_id(tid);
+    if (!tbl || tbl->kind != wire_v2::table_kind::model) return;
+
+    const uuid_t gid = uuid_t::from_string(global_id);
+    if (gid.is_nil()) return;
+
+    const std::string effective_scope = normalize_scope_key(scope_key);
+    const hlc_stamp stamp = bridge->clock->tick_local();
+    row_hlc_meta meta;
+    auto instr = build_insert_object_instruction(*tbl, schema, tid, gid, effective_scope, values, stamp, meta);
+
+    save_row_hlc_meta(*db_, table_name, gid, meta);
+    outbox_v2::enqueue(*db_, effective_scope, stamp.raw, {std::move(instr)});
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_insert_bulk(
+    const std::string& table_name,
+    const std::string& scope_key,
+    const std::vector<std::pair<std::string, std::vector<std::pair<std::string, column_value_t>>>>& items) {
+    if (!is_sync_v2_capture_enabled() || items.empty()) return;
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t tid = schema.local_table_id(table_name);
+    const auto* tbl = schema.table_by_local_id(tid);
+    if (!tbl || tbl->kind != wire_v2::table_kind::model) return;
+
+    const std::string effective_scope = normalize_scope_key(scope_key);
+    std::vector<wire_v2::instruction> instrs;
+    instrs.reserve(items.size());
+    hlc_t max_hlc = 0;
+
+    for (const auto& [gid_str, values] : items) {
+        if (gid_str.empty()) continue;
+        const uuid_t gid = uuid_t::from_string(gid_str);
+        if (gid.is_nil()) continue;
+        const hlc_stamp stamp = bridge->clock->tick_local();
+        max_hlc = std::max(max_hlc, stamp.raw);
+        row_hlc_meta meta;
+        instrs.push_back(build_insert_object_instruction(
+            *tbl, schema, tid, gid, effective_scope, values, stamp, meta));
+        save_row_hlc_meta(*db_, table_name, gid, meta);
+    }
+    if (instrs.empty()) return;
+
+    outbox_v2::enqueue(*db_, effective_scope, max_hlc, instrs);
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_update_column(
+    const std::string& table_name,
+    int64_t row_id,
+    const std::string& col_name,
+    const column_value_t& value,
+    const std::optional<std::string>& old_scope_key) {
+    if (!is_sync_v2_capture_enabled() || row_id == 0) return;
+    if (col_name == "id" || col_name == "globalId") return;
+
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t tid = schema.local_table_id(table_name);
+    const auto* tbl = schema.table_by_local_id(tid);
+    if (!tbl || tbl->kind != wire_v2::table_kind::model) return;
+
+    const bool is_scope_col = (col_name == "scopeKey");
+    uint64_t cid = schema_intern_map::kScopeKeyColId;
+    const sync_v2_column_schema* col_schema = nullptr;
+    if (!is_scope_col) {
+        cid = schema.local_col_id(table_name, col_name);
+        if (cid == 0) return;
+        col_schema = find_column_schema(*tbl, col_name);
+    }
+
+    const bool has_scope_col = db_->get_table_info(table_name).count("scopeKey") > 0;
+    const std::string sel_sql = has_scope_col
+        ? ("SELECT globalId, scopeKey FROM " + quote_ident(table_name) + " WHERE id = ? LIMIT 1")
+        : ("SELECT globalId FROM " + quote_ident(table_name) + " WHERE id = ? LIMIT 1");
+    auto rows = db_->query(sel_sql, {row_id});
+    if (rows.empty()) return;
+
+    auto gid_it = rows[0].find("globalId");
+    if (gid_it == rows[0].end() || !std::holds_alternative<std::string>(gid_it->second)) return;
+    const uuid_t gid = uuid_t::from_string(std::get<std::string>(gid_it->second));
+    if (gid.is_nil()) return;
+
+    std::string current_scope = kDefaultScopeKey;
+    if (has_scope_col) {
+        auto sk_it = rows[0].find("scopeKey");
+        if (sk_it != rows[0].end() && std::holds_alternative<std::string>(sk_it->second)) {
+            current_scope = normalize_scope_key(std::get<std::string>(sk_it->second));
+        }
+    }
+    const std::string outbox_scope = (is_scope_col && old_scope_key.has_value() && !old_scope_key->empty())
+        ? *old_scope_key
+        : current_scope;
+
+    const hlc_stamp stamp = bridge->clock->tick_local();
+    wire_v2::instr_update_columns upd;
+    upd.table_id = tid;
+    upd.global_id = gid;
+    upd.columns.push_back(wire_v2::col_mutation{
+        cid,
+        is_scope_col ? wire_v2::wire_value::from_column_value(value)
+                     : column_value_to_wire_value(value, col_schema),
+        stamp.raw,
+        stamp.actor_hash,
+    });
+
+    row_hlc_meta meta = load_row_hlc_meta(*db_, table_name, gid);
+    meta.col_hlcs[col_name] = stamp;
+    save_row_hlc_meta(*db_, table_name, gid, meta);
+
+    outbox_v2::enqueue(*db_, outbox_scope, stamp.raw, {wire_v2::instruction{std::move(upd)}});
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_update_geo_bounds(
+    const std::string& table_name,
+    int64_t row_id,
+    const std::string& prop_name,
+    const std::optional<geo_bounds>& bounds) {
+    if (!is_sync_v2_capture_enabled() || row_id == 0) return;
+
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t tid = schema.local_table_id(table_name);
+    const auto* tbl = schema.table_by_local_id(tid);
+    if (!tbl || tbl->kind != wire_v2::table_kind::model) return;
+    const uint64_t cid = schema.local_col_id(table_name, prop_name);
+    if (cid == 0) return;
+
+    const bool has_scope_col = db_->get_table_info(table_name).count("scopeKey") > 0;
+    const std::string sel_sql = has_scope_col
+        ? ("SELECT globalId, scopeKey FROM " + quote_ident(table_name) + " WHERE id = ? LIMIT 1")
+        : ("SELECT globalId FROM " + quote_ident(table_name) + " WHERE id = ? LIMIT 1");
+    auto rows = db_->query(sel_sql, {row_id});
+    if (rows.empty()) return;
+
+    auto gid_it = rows[0].find("globalId");
+    if (gid_it == rows[0].end() || !std::holds_alternative<std::string>(gid_it->second)) return;
+    const uuid_t gid = uuid_t::from_string(std::get<std::string>(gid_it->second));
+    if (gid.is_nil()) return;
+
+    std::string scope_key = kDefaultScopeKey;
+    if (has_scope_col) {
+        auto sk_it = rows[0].find("scopeKey");
+        if (sk_it != rows[0].end() && std::holds_alternative<std::string>(sk_it->second)) {
+            scope_key = normalize_scope_key(std::get<std::string>(sk_it->second));
+        }
+    }
+
+    const hlc_stamp stamp = bridge->clock->tick_local();
+    wire_v2::instr_update_columns upd;
+    upd.table_id = tid;
+    upd.global_id = gid;
+    upd.columns.push_back(wire_v2::col_mutation{
+        cid,
+        bounds.has_value() ? wire_v2::wire_value(*bounds) : wire_v2::wire_value(nullptr),
+        stamp.raw,
+        stamp.actor_hash,
+    });
+
+    row_hlc_meta meta = load_row_hlc_meta(*db_, table_name, gid);
+    meta.col_hlcs[prop_name] = stamp;
+    save_row_hlc_meta(*db_, table_name, gid, meta);
+
+    outbox_v2::enqueue(*db_, scope_key, stamp.raw, {wire_v2::instruction{std::move(upd)}});
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_erase(
+    const std::string& table_name,
+    const std::string& global_id,
+    const std::string& scope_key) {
+    if (!is_sync_v2_capture_enabled() || global_id.empty()) return;
+
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t tid = schema.local_table_id(table_name);
+    if (tid == 0) return;
+
+    const uuid_t gid = uuid_t::from_string(global_id);
+    if (gid.is_nil()) return;
+
+    const std::string effective_scope = normalize_scope_key(scope_key);
+    const hlc_stamp stamp = bridge->clock->tick_local();
+    wire_v2::instr_erase_object er;
+    er.table_id = tid;
+    er.global_id = gid;
+    er.deleted_hlc = stamp.raw;
+    er.actor_hash = stamp.actor_hash;
+
+    row_hlc_meta meta = load_row_hlc_meta(*db_, table_name, gid);
+    meta.deleted = stamp;
+    meta.col_hlcs.clear();
+    save_row_hlc_meta(*db_, table_name, gid, meta);
+
+    outbox_v2::enqueue(*db_, effective_scope, stamp.raw, {wire_v2::instruction{std::move(er)}});
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_set_link(
+    const std::string& link_table,
+    const std::string& lhs_gid,
+    const std::optional<std::string>& rhs_gid,
+    const std::string& rhs_table,
+    const std::string& scope_key) {
+    if (!is_sync_v2_capture_enabled() || lhs_gid.empty()) return;
+
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t ltid = schema.local_table_id(link_table);
+    const auto* tbl = schema.table_by_local_id(ltid);
+    if (!tbl || tbl->kind != wire_v2::table_kind::link_to_one) return;
+
+    const uuid_t lhs = uuid_t::from_string(lhs_gid);
+    if (lhs.is_nil()) return;
+
+    std::optional<uuid_t> rhs_uuid;
+    uint64_t rhs_type_id = 0;
+    if (rhs_gid.has_value() && !rhs_gid->empty()) {
+        const uuid_t r = uuid_t::from_string(*rhs_gid);
+        if (r.is_nil()) return;
+        rhs_uuid = r;
+        if (tbl->is_virtual && !rhs_table.empty()) {
+            rhs_type_id = schema.local_table_id(rhs_table);
+        }
+    }
+
+    const std::string effective_scope = normalize_scope_key(scope_key);
+    const hlc_stamp stamp = bridge->clock->tick_local();
+    wire_v2::instr_set_link sl;
+    sl.link_table_id = ltid;
+    sl.lhs = lhs;
+    sl.rhs = rhs_uuid;
+    sl.rhs_type_id = rhs_type_id;
+    sl.hlc = stamp.raw;
+    sl.actor_hash = stamp.actor_hash;
+
+    row_hlc_meta meta = load_row_hlc_meta(*db_, link_table, lhs);
+    meta.created = stamp;
+    save_row_hlc_meta(*db_, link_table, lhs, meta);
+
+    outbox_v2::enqueue(*db_, effective_scope, stamp.raw, {wire_v2::instruction{std::move(sl)}});
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_link_list_insert(
+    const std::string& link_table,
+    const std::string& link_gid,
+    const std::string& lhs_gid,
+    const std::string& rhs_gid,
+    const std::string& rhs_table,
+    const std::string& ord,
+    const std::string& scope_key) {
+    if (!is_sync_v2_capture_enabled() || lhs_gid.empty() || rhs_gid.empty()) return;
+
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t ltid = schema.local_table_id(link_table);
+    const auto* tbl = schema.table_by_local_id(ltid);
+    if (!tbl) return;
+
+    // Swift's VirtualLink mutates to-one virtual links via link_list (clear + pushBack);
+    // dispatch to SetLink automatically when the schema classifies this table as link_to_one.
+    if (tbl->kind == wire_v2::table_kind::link_to_one) {
+        capture_sync_v2_set_link(link_table, lhs_gid, rhs_gid, rhs_table, scope_key);
+        return;
+    }
+    if (tbl->kind != wire_v2::table_kind::link_list) return;
+
+    const uuid_t link_id = uuid_t::from_string(link_gid);
+    const uuid_t lhs = uuid_t::from_string(lhs_gid);
+    const uuid_t rhs = uuid_t::from_string(rhs_gid);
+    if (link_id.is_nil() || lhs.is_nil() || rhs.is_nil()) return;
+
+    uint64_t rhs_type_id = 0;
+    if (tbl->is_virtual && !rhs_table.empty()) {
+        rhs_type_id = schema.local_table_id(rhs_table);
+    }
+
+    const std::string effective_scope = normalize_scope_key(scope_key);
+    const hlc_stamp stamp = bridge->clock->tick_local();
+    wire_v2::instr_link_list_insert ins;
+    ins.link_table_id = ltid;
+    ins.link_id = link_id;
+    ins.lhs = lhs;
+    ins.rhs = rhs;
+    ins.rhs_type_id = rhs_type_id;
+    ins.ord = ord;
+    ins.hlc = stamp.raw;
+    ins.actor_hash = stamp.actor_hash;
+
+    row_hlc_meta meta = load_row_hlc_meta(*db_, link_table, link_id);
+    meta.created = stamp;
+    meta.deleted = hlc_stamp{};
+    meta.col_hlcs["ord"] = stamp;
+    save_row_hlc_meta(*db_, link_table, link_id, meta);
+
+    outbox_v2::enqueue(*db_, effective_scope, stamp.raw, {wire_v2::instruction{std::move(ins)}});
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_link_list_move(
+    const std::string& link_table,
+    const std::string& link_gid,
+    const std::string& lhs_gid,
+    const std::string& new_ord,
+    const std::string& scope_key) {
+    if (!is_sync_v2_capture_enabled() || link_gid.empty() || lhs_gid.empty()) return;
+
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t ltid = schema.local_table_id(link_table);
+    const auto* tbl = schema.table_by_local_id(ltid);
+    if (!tbl || tbl->kind != wire_v2::table_kind::link_list) return;
+
+    const uuid_t link_id = uuid_t::from_string(link_gid);
+    const uuid_t lhs = uuid_t::from_string(lhs_gid);
+    if (link_id.is_nil() || lhs.is_nil()) return;
+
+    const std::string effective_scope = normalize_scope_key(scope_key);
+    const hlc_stamp stamp = bridge->clock->tick_local();
+    wire_v2::instr_link_list_move mv;
+    mv.link_table_id = ltid;
+    mv.link_id = link_id;
+    mv.lhs = lhs;
+    mv.new_ord = new_ord;
+    mv.hlc = stamp.raw;
+    mv.actor_hash = stamp.actor_hash;
+
+    row_hlc_meta meta = load_row_hlc_meta(*db_, link_table, link_id);
+    meta.col_hlcs["ord"] = stamp;
+    save_row_hlc_meta(*db_, link_table, link_id, meta);
+
+    outbox_v2::enqueue(*db_, effective_scope, stamp.raw, {wire_v2::instruction{std::move(mv)}});
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_link_list_erase(
+    const std::string& link_table,
+    const std::string& link_gid,
+    const std::string& lhs_gid,
+    const std::string& scope_key) {
+    if (!is_sync_v2_capture_enabled() || lhs_gid.empty()) return;
+
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t ltid = schema.local_table_id(link_table);
+    const auto* tbl = schema.table_by_local_id(ltid);
+    if (!tbl) return;
+
+    // Swift's VirtualLink clears to-one virtual links via link_list::clear/erase.
+    if (tbl->kind == wire_v2::table_kind::link_to_one) {
+        capture_sync_v2_set_link(link_table, lhs_gid, std::nullopt, "", scope_key);
+        return;
+    }
+    if (tbl->kind != wire_v2::table_kind::link_list || link_gid.empty()) return;
+
+    const uuid_t link_id = uuid_t::from_string(link_gid);
+    const uuid_t lhs = uuid_t::from_string(lhs_gid);
+    if (link_id.is_nil() || lhs.is_nil()) return;
+
+    const std::string effective_scope = normalize_scope_key(scope_key);
+    const hlc_stamp stamp = bridge->clock->tick_local();
+    wire_v2::instr_link_list_erase er;
+    er.link_table_id = ltid;
+    er.link_id = link_id;
+    er.lhs = lhs;
+    er.deleted_hlc = stamp.raw;
+    er.actor_hash = stamp.actor_hash;
+
+    row_hlc_meta meta = load_row_hlc_meta(*db_, link_table, link_id);
+    meta.deleted = stamp;
+    meta.col_hlcs.clear();
+    save_row_hlc_meta(*db_, link_table, link_id, meta);
+
+    outbox_v2::enqueue(*db_, effective_scope, stamp.raw, {wire_v2::instruction{std::move(er)}});
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_union_upsert(
+    const std::string& union_table,
+    const std::string& union_gid,
+    const std::string& case_tag,
+    const std::vector<std::pair<std::string, column_value_t>>& fields,
+    const std::string& scope_key) {
+    if (!is_sync_v2_capture_enabled() || union_gid.empty()) return;
+
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t utid = schema.local_table_id(union_table);
+    const auto* tbl = schema.table_by_local_id(utid);
+    if (!tbl || tbl->kind != wire_v2::table_kind::union_table) return;
+
+    const uuid_t gid = uuid_t::from_string(union_gid);
+    if (gid.is_nil()) return;
+
+    const std::string effective_scope = normalize_scope_key(scope_key);
+    const hlc_stamp stamp = bridge->clock->tick_local();
+    wire_v2::instr_union_upsert uu;
+    uu.union_table_id = utid;
+    uu.global_id = gid;
+    uu.case_tag = case_tag;
+    uu.hlc = stamp.raw;
+    uu.actor_hash = stamp.actor_hash;
+
+    row_hlc_meta meta;
+    meta.created = stamp;
+    for (const auto& [col_name, col_val] : fields) {
+        if (col_name == "id" || col_name == "globalId" || col_name == "case" || col_name == "scopeKey") {
+            continue;
+        }
+        const uint64_t cid = schema.local_col_id(union_table, col_name);
+        if (cid == 0) continue;
+        const auto* cschema = find_column_schema(*tbl, col_name);
+        uu.fields.push_back(wire_v2::col_mutation{
+            cid,
+            column_value_to_wire_value(col_val, cschema),
+            stamp.raw,
+            stamp.actor_hash,
+        });
+        meta.col_hlcs[col_name] = stamp;
+    }
+
+    save_row_hlc_meta(*db_, union_table, gid, meta);
+    outbox_v2::enqueue(*db_, effective_scope, stamp.raw, {wire_v2::instruction{std::move(uu)}});
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_geo_list_replace(
+    const std::string& geo_table,
+    const std::string& owner_gid,
+    const std::string& scope_key) {
+    if (!is_sync_v2_capture_enabled() || owner_gid.empty()) return;
+
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t gtid = schema.local_table_id(geo_table);
+    const auto* tbl = schema.table_by_local_id(gtid);
+    if (!tbl || tbl->kind != wire_v2::table_kind::geo_list) return;
+
+    const uuid_t owner = uuid_t::from_string(owner_gid);
+    if (owner.is_nil()) return;
+
+    std::vector<geo_bounds> boxes;
+    if (db_->table_exists(geo_table)) {
+        auto rows = db_->query(
+            "SELECT minLat, maxLat, minLon, maxLon FROM " + quote_ident(geo_table) +
+            " WHERE parent_id = ? ORDER BY id ASC",
+            {owner_gid});
+        boxes.reserve(rows.size());
+        for (const auto& r : rows) {
+            double min_lat = 0.0, max_lat = 0.0, min_lon = 0.0, max_lon = 0.0;
+            if (auto it = r.find("minLat"); it != r.end()) extract_double_value(it->second, min_lat);
+            if (auto it = r.find("maxLat"); it != r.end()) extract_double_value(it->second, max_lat);
+            if (auto it = r.find("minLon"); it != r.end()) extract_double_value(it->second, min_lon);
+            if (auto it = r.find("maxLon"); it != r.end()) extract_double_value(it->second, max_lon);
+            boxes.emplace_back(min_lat, max_lat, min_lon, max_lon);
+        }
+    }
+
+    const std::string effective_scope = normalize_scope_key(scope_key);
+    const hlc_stamp stamp = bridge->clock->tick_local();
+    wire_v2::instr_geo_list_replace gl;
+    gl.geo_table_id = gtid;
+    gl.owner_global_id = owner;
+    gl.boxes = std::move(boxes);
+    gl.hlc = stamp.raw;
+    gl.actor_hash = stamp.actor_hash;
+
+    row_hlc_meta meta = load_row_hlc_meta(*db_, geo_table, owner);
+    meta.created = stamp;
+    save_row_hlc_meta(*db_, geo_table, owner, meta);
+
+    outbox_v2::enqueue(*db_, effective_scope, stamp.raw, {wire_v2::instruction{std::move(gl)}});
+    mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::capture_sync_v2_link_cascade_for_deleted_rhs(
+    const std::string& link_table,
+    const std::vector<std::string>& deleted_rhs_gids,
+    bool is_virtual,
+    const std::string& deleted_table) {
+    if (!is_sync_v2_capture_enabled() || deleted_rhs_gids.empty() || !db_->table_exists(link_table)) return;
+
+    std::shared_ptr<sync_v2_capture_bridge> bridge;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_bridge_mutex_);
+        bridge = sync_v2_bridge_;
+    }
+    if (!bridge || !bridge->local_schema || !bridge->clock) return;
+
+    const auto& schema = *bridge->local_schema;
+    const uint64_t ltid = schema.local_table_id(link_table);
+    const auto* tbl = schema.table_by_local_id(ltid);
+    if (!tbl || (tbl->kind != wire_v2::table_kind::link_to_one &&
+                 tbl->kind != wire_v2::table_kind::link_list)) {
+        return;
+    }
+
+    const auto cols = db_->get_table_info(link_table);
+    const bool has_scope = cols.count("scopeKey") > 0;
+    const std::string sel_cols = has_scope ? "globalId, lhs, scopeKey" : "globalId, lhs";
+
+    constexpr size_t kChunk = 400;
+    for (size_t offset = 0; offset < deleted_rhs_gids.size(); offset += kChunk) {
+        const size_t count = std::min(kChunk, deleted_rhs_gids.size() - offset);
+        std::string placeholders;
+        std::vector<column_value_t> params;
+        params.reserve(count + (is_virtual ? 1 : 0));
+        if (is_virtual) {
+            params.push_back(deleted_table);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (i > 0) placeholders += ',';
+            placeholders += '?';
+            params.push_back(deleted_rhs_gids[offset + i]);
+        }
+        const std::string sql = is_virtual
+            ? ("SELECT " + sel_cols + " FROM " + quote_ident(link_table) +
+               " WHERE rhs_type = ? AND rhs IN (" + placeholders + ")")
+            : ("SELECT " + sel_cols + " FROM " + quote_ident(link_table) +
+               " WHERE rhs IN (" + placeholders + ")");
+        auto rows = db_->query(sql, params);
+        for (const auto& r : rows) {
+            std::string lgid;
+            std::string lhs;
+            std::string sk = kDefaultScopeKey;
+            if (auto it = r.find("globalId"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                lgid = std::get<std::string>(it->second);
+            }
+            if (auto it = r.find("lhs"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                lhs = std::get<std::string>(it->second);
+            }
+            if (has_scope) {
+                if (auto it = r.find("scopeKey"); it != r.end() && std::holds_alternative<std::string>(it->second)) {
+                    sk = normalize_scope_key(std::get<std::string>(it->second));
+                }
+            }
+            if (lhs.empty()) continue;
+            if (tbl->kind == wire_v2::table_kind::link_to_one) {
+                capture_sync_v2_set_link(link_table, lhs, std::nullopt, "", sk);
+            } else {
+                capture_sync_v2_link_list_erase(link_table, lgid, lhs, sk);
+            }
+        }
+    }
 }
 
 }  // namespace lattice

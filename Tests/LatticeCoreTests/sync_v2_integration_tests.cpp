@@ -2,6 +2,8 @@
 
 #include <LatticeCore.hpp>
 #include <lattice.hpp>
+#include <list.hpp>
+#include <geo_bounds.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -478,12 +480,13 @@ TEST(SyncV2Integration, ScopeRevokedEvictsLocallyAndPurgesPendingOutbox) {
     owner_db.scoped("scope:public").add(IntSyncNote{
         "Public", "public_text", pack_floats({0.0f, 1.0f, 0.0f, 0.0f}), {3.0, 4.0, 3.0, 4.0}
     });
-    // Queue a pending outbox row for scope:secret (by disconnecting briefly or direct outbox enqueue)
+    // Queue a pending outbox row for scope:secret (local add above already captured 1 in-flight row,
+    // plus this second queued row = 2 total pending rows before revocation).
     lattice::outbox_v2::enqueue(
         owner_db.db(), "scope:secret", lattice::pack_hlc(1735689600500ULL, 1),
         {make_note_insert(schema, l_uuid::generate(), lattice::pack_hlc(1735689600500ULL, 1),
                           1u, "Queued", "queued_secret", {1.0f, 0.0f, 0.0f, 0.0f}, {1.0, 2.0, 1.0, 2.0})});
-    ASSERT_EQ(scalar_int(owner_db.db(), "SELECT COUNT(*) FROM _lattice_sync_outbox_v2 WHERE scope_key='scope:secret'"), 1);
+    ASSERT_EQ(scalar_int(owner_db.db(), "SELECT COUNT(*) FROM _lattice_sync_outbox_v2 WHERE scope_key='scope:secret'"), 2);
 
     // Server sends SCOPE_REVOKED for scope:secret
     {
@@ -1083,6 +1086,913 @@ TEST(SyncV2Integration, LegacyV1EmptyOrdPreservesRowidWhileNonEmptyOrdUsesFracti
     delete parent_ref;
     ref->close();
     delete ref;
+}
+
+// ============================================================================
+// 3. Client-to-Server Sync v2 Wiring Seams (#100 / #101):
+//    (a) Local write capture -> _lattice_sync_outbox_v2 / UPLOAD_TX + batching/rollback/no-echo
+//    (b) Reserved col_id == 0 for scopeKey (BOOTSTRAP_CHUNK / ScopeEnter / UpdateColumns)
+//    (c) handle_scope_revoked bridge callback + live observer / header-ring invalidation
+// ============================================================================
+
+namespace {
+
+std::vector<lattice::wire_v2::msg_upload_tx> collect_upload_txs(const MockSyncV2Transport& transport,
+                                                                size_t start_idx = 0) {
+    std::vector<lattice::wire_v2::msg_upload_tx> out;
+    for (size_t i = start_idx; i < transport.sent_frames.size(); ++i) {
+        auto frame = transport.decode_sent(i);
+        if (frame.opcode() == lattice::wire_v2::frame_opcode::upload_tx) {
+            out.push_back(std::get<lattice::wire_v2::msg_upload_tx>(frame.message));
+        }
+    }
+    return out;
+}
+
+lattice::wire_v2::frame make_offset_hello_ack(const lattice::schema_intern_map& schema,
+                                              lattice::hlc_t server_hlc,
+                                              uint64_t tid_offset,
+                                              uint64_t cid_offset) {
+    lattice::wire_v2::msg_hello_ack ack;
+    ack.server_hlc = server_hlc;
+    ack.negotiated_flags = lattice::wire_v2::kCapIntern | lattice::wire_v2::kCapEphemeral;
+    ack.max_frame_bytes = static_cast<uint32_t>(lattice::wire_v2::kMaxUncompressedFrameBytes);
+    ack.tables = schema.to_intern_entries();
+    for (auto& t : ack.tables) {
+        t.table_id += tid_offset;
+        for (auto& c : t.columns) {
+            c.col_id += cid_offset;
+        }
+    }
+    lattice::wire_v2::frame f;
+    f.flags = lattice::wire_v2::kFlagIntern;
+    f.req_id = 1;
+    f.message = std::move(ack);
+    return f;
+}
+
+}  // namespace
+
+TEST(SyncV2Integration, LocalWriteCaptureBridgeEmitsAllTypedInstructions) {
+    auto factory = std::make_shared<ScopedMockNetworkFactory>();
+    factory->install(factory);
+
+    lattice::SchemaVector schemas;
+
+    // Child model
+    lattice::SwiftSchema child_props;
+    {
+        lattice::property_descriptor name_p;
+        name_p.name = "name";
+        name_p.column_name = "name";
+        name_p.type = lattice::column_type::text;
+        name_p.kind = lattice::property_kind::primitive;
+        child_props["name"] = name_p;
+
+        lattice::property_descriptor score_p;
+        score_p.name = "score";
+        score_p.column_name = "score";
+        score_p.type = lattice::column_type::integer;
+        score_p.kind = lattice::property_kind::primitive;
+        child_props["score"] = score_p;
+    }
+    schemas.push_back({"WireChild", child_props, {}});
+
+    // Union descriptor
+    lattice::union_descriptor udesc;
+    udesc.union_table_name = "_WireUnion";
+    udesc.cases = {
+        {"note", {{"", lattice::column_type::text, false, ""}}},
+        {"ref", {{"target", lattice::column_type::text, true, "WireChild"}}},
+    };
+
+    // Parent model covering primitives, vector, geo_bounds, link, virtual_link, list, virtual_list, geo_list, union
+    lattice::SwiftSchema parent_props;
+    {
+        lattice::property_descriptor title_p;
+        title_p.name = "title";
+        title_p.column_name = "title";
+        title_p.type = lattice::column_type::text;
+        title_p.kind = lattice::property_kind::primitive;
+        parent_props["title"] = title_p;
+
+        lattice::property_descriptor count_p;
+        count_p.name = "count";
+        count_p.column_name = "count";
+        count_p.type = lattice::column_type::integer;
+        count_p.kind = lattice::property_kind::primitive;
+        parent_props["count"] = count_p;
+
+        lattice::property_descriptor emb_p;
+        emb_p.name = "embedding";
+        emb_p.column_name = "embedding";
+        emb_p.type = lattice::column_type::blob;
+        emb_p.kind = lattice::property_kind::primitive;
+        emb_p.nullable = true;
+        emb_p.is_vector = true;
+        parent_props["embedding"] = emb_p;
+
+        lattice::property_descriptor area_p;
+        area_p.name = "area";
+        area_p.column_name = "area";
+        area_p.type = lattice::column_type::real;
+        area_p.kind = lattice::property_kind::primitive;
+        area_p.nullable = true;
+        area_p.is_geo_bounds = true;
+        parent_props["area"] = area_p;
+
+        lattice::property_descriptor link_p;
+        link_p.name = "primary";
+        link_p.column_name = "primary";
+        link_p.type = lattice::column_type::text;
+        link_p.kind = lattice::property_kind::link;
+        link_p.target_table = "WireChild";
+        link_p.link_table = "_WireParent_WireChild_primary";
+        parent_props["primary"] = link_p;
+
+        lattice::property_descriptor vlink_p;
+        vlink_p.name = "vlink";
+        vlink_p.column_name = "vlink";
+        vlink_p.type = lattice::column_type::text;
+        vlink_p.kind = lattice::property_kind::virtual_link;
+        vlink_p.target_table = "WireChild";
+        vlink_p.link_table = "_WireParent_vlink";
+        parent_props["vlink"] = vlink_p;
+
+        lattice::property_descriptor list_p;
+        list_p.name = "items";
+        list_p.column_name = "items";
+        list_p.type = lattice::column_type::text;
+        list_p.kind = lattice::property_kind::list;
+        list_p.target_table = "WireChild";
+        list_p.link_table = "_WireParent_WireChild_items";
+        parent_props["items"] = list_p;
+
+        lattice::property_descriptor vlist_p;
+        vlist_p.name = "vitems";
+        vlist_p.column_name = "vitems";
+        vlist_p.type = lattice::column_type::text;
+        vlist_p.kind = lattice::property_kind::virtual_list;
+        vlist_p.target_table = "WireChild";
+        vlist_p.link_table = "_WireParent_vitems";
+        parent_props["vitems"] = vlist_p;
+
+        lattice::property_descriptor zones_p;
+        zones_p.name = "zones";
+        zones_p.column_name = "zones";
+        zones_p.type = lattice::column_type::real;
+        zones_p.kind = lattice::property_kind::list;
+        zones_p.is_geo_bounds = true;
+        parent_props["zones"] = zones_p;
+
+        lattice::property_descriptor union_p;
+        union_p.name = "payload";
+        union_p.column_name = "payload";
+        union_p.type = lattice::column_type::text;
+        union_p.kind = lattice::property_kind::union_type;
+        union_p.is_union = true;
+        union_p.union_desc = udesc;
+        parent_props["payload"] = union_p;
+    }
+    schemas.push_back({"WireParent", parent_props, {}});
+
+    lattice::swift_configuration cfg;
+    cfg.path = "";
+    auto* ref = lattice::swift_lattice_ref::create(cfg, schemas);
+    ASSERT_NE(ref, nullptr);
+
+    lattice::swift_sync_v2_config v2_cfg;
+    v2_cfg.wss_endpoint = "wss://sync.example.test/v2";
+    v2_cfg.client_id = "wire-capture-client";
+    ASSERT_TRUE(ref->enable_sync_v2(v2_cfg));
+    ASSERT_NE(factory->last_transport, nullptr);
+    auto* transport = factory->last_transport;
+
+    // Install non-identity server intern map (+100 on table_id, +50 on col_id)
+    constexpr uint64_t kTidOff = 100;
+    constexpr uint64_t kCidOff = 50;
+    auto local_schema = ref->get()->build_sync_v2_schema_map();
+    auto server_schema = local_schema;
+    auto hello_ack = make_offset_hello_ack(local_schema, lattice::pack_hlc(1735689600000ULL, 1), kTidOff, kCidOff);
+    server_schema.apply_server_map(std::get<lattice::wire_v2::msg_hello_ack>(hello_ack.message).tables);
+    transport->deliver_from_server(hello_ack);
+    ASSERT_TRUE(ref->is_sync_v2_connected());
+
+    auto make_child = [&](const std::string& name, int64_t score) {
+        lattice::swift_dynamic_object sdo;
+        sdo.table_name = "WireChild";
+        sdo.properties = child_props;
+        sdo.values["name"] = name;
+        sdo.values["score"] = score;
+        return lattice::dynamic_object_ref::wrap(std::make_shared<lattice::dynamic_object>(sdo));
+    };
+
+    // 1. add_in_scope with embedded unmanaged link, list, geo_list, union (with linked leaf), vector, geo_bounds
+    size_t sent_cursor = transport->sent_frames.size();
+    auto* primary_child = make_child("Primary", 10);
+    auto* list_child_a = make_child("ItemA", 1);
+    auto* list_child_b = make_child("ItemB", 2);
+    auto* union_leaf = make_child("UnionLeaf", 99);
+
+    lattice::swift_dynamic_object parent_sdo;
+    parent_sdo.table_name = "WireParent";
+    parent_sdo.properties = parent_props;
+    parent_sdo.values["title"] = std::string("Root");
+    parent_sdo.values["count"] = int64_t{5};
+    parent_sdo.values["embedding"] = pack_floats({0.25f, 0.5f, 0.75f, 1.0f});
+    parent_sdo.set_geo_bounds("area", lattice::geo_bounds(10.0, 20.0, 30.0, 40.0));
+    parent_sdo.link_values["primary"] = primary_child->shared();
+    auto staged_list = std::make_shared<lattice::link_list>();
+    staged_list->push_back(*list_child_a);
+    staged_list->push_back(*list_child_b);
+    parent_sdo.list_values["items"] = staged_list;
+    parent_sdo.geo_bounds_lists["zones"] = {
+        lattice::geo_bounds(1.0, 2.0, 3.0, 4.0),
+        lattice::geo_bounds(5.0, 6.0, 7.0, 8.0),
+    };
+    lattice::union_value staged_union;
+    staged_union.case_name = "ref";
+    staged_union.set_link_ref("target", *union_leaf);
+    parent_sdo.union_values["payload"] = std::make_shared<lattice::union_value>(staged_union);
+
+    auto* parent_ref = lattice::dynamic_object_ref::wrap(std::make_shared<lattice::dynamic_object>(parent_sdo));
+    lattice::cxx_error err;
+    ref->add_in_scope(*parent_ref, "scope:alpha", err);
+    ASSERT_TRUE(err.msg.empty()) << err.msg;
+
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        std::string upload_dump;
+        for (const auto& u : uploads) {
+            upload_dump += "[tx=" + std::to_string(u.tx_id) + " scope=" + u.scope_key + " ops=";
+            for (const auto& i : u.instructions) upload_dump += std::to_string(static_cast<int>(i.opcode())) + ",";
+            upload_dump += "] ";
+        }
+        ASSERT_EQ(uploads.size(), 1u) << "add_in_scope with children/links/geo/union must batch into ONE UPLOAD_TX: " << upload_dump;
+        EXPECT_EQ(uploads[0].scope_key, "scope:alpha");
+        const auto local_instrs = server_schema.remap_to_local(uploads[0].instructions);
+
+        size_t insert_count = 0, set_link_count = 0, list_ins_count = 0, geo_rep_count = 0, union_count = 0;
+        bool saw_parent_scope_col0 = false, saw_parent_vec = false, saw_parent_geo = false;
+        const uint64_t parent_tid = local_schema.local_table_id("WireParent");
+        const uint64_t emb_cid = local_schema.local_col_id("WireParent", "embedding");
+        const uint64_t area_cid = local_schema.local_col_id("WireParent", "area");
+        for (const auto& ins : local_instrs) {
+            switch (ins.opcode()) {
+                case lattice::wire_v2::instr_opcode::insert_object: {
+                    ++insert_count;
+                    const auto& io = std::get<lattice::wire_v2::instr_insert_object>(ins.payload);
+                    if (io.table_id == parent_tid) {
+                        for (const auto& c : io.columns) {
+                            if (c.col_id == 0 && std::get<std::string>(c.value.storage) == "scope:alpha") {
+                                saw_parent_scope_col0 = true;
+                            }
+                            if (c.col_id == emb_cid && c.value.tag() == lattice::wire_v2::value_tag::float32_vec_val) {
+                                saw_parent_vec = true;
+                            }
+                            if (c.col_id == area_cid && c.value.tag() == lattice::wire_v2::value_tag::geo_bounds_val) {
+                                saw_parent_geo = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case lattice::wire_v2::instr_opcode::set_link: ++set_link_count; break;
+                case lattice::wire_v2::instr_opcode::link_list_insert: {
+                    const auto& lli = std::get<lattice::wire_v2::instr_link_list_insert>(ins.payload);
+                    EXPECT_FALSE(lli.link_id.is_nil());
+                    EXPECT_FALSE(lli.ord.empty());
+                    ++list_ins_count;
+                    break;
+                }
+                case lattice::wire_v2::instr_opcode::geo_list_replace: {
+                    const auto& glr = std::get<lattice::wire_v2::instr_geo_list_replace>(ins.payload);
+                    EXPECT_EQ(glr.boxes.size(), 2u);
+                    ++geo_rep_count;
+                    break;
+                }
+                case lattice::wire_v2::instr_opcode::union_upsert: {
+                    const auto& uu = std::get<lattice::wire_v2::instr_union_upsert>(ins.payload);
+                    EXPECT_EQ(uu.case_tag, "ref");
+                    ++union_count;
+                    break;
+                }
+                default: break;
+            }
+        }
+        EXPECT_EQ(insert_count, 5u);  // parent + primary + 2 list items + union leaf
+        EXPECT_EQ(set_link_count, 1u);
+        EXPECT_EQ(list_ins_count, 2u);
+        EXPECT_EQ(geo_rep_count, 1u);
+        EXPECT_EQ(union_count, 1u);
+        EXPECT_TRUE(saw_parent_scope_col0);
+        EXPECT_TRUE(saw_parent_vec);
+        EXPECT_TRUE(saw_parent_geo);
+    }
+
+    // 2. add_preserving_global_id_in_scope & add_bulk_in_scope
+    sent_cursor = transport->sent_frames.size();
+    const std::string preserved_gid = l_uuid::generate().to_string();
+    auto* preserved_child = make_child("Preserved", 77);
+    ref->add_preserving_global_id_in_scope(*preserved_child, preserved_gid, "scope:alpha", err);
+    ASSERT_TRUE(err.msg.empty()) << err.msg;
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 1u);
+        const auto local_instrs = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(local_instrs.size(), 1u);
+        ASSERT_EQ(local_instrs[0].opcode(), lattice::wire_v2::instr_opcode::insert_object);
+        EXPECT_EQ(std::get<lattice::wire_v2::instr_insert_object>(local_instrs[0].payload).global_id.to_string(),
+                  preserved_gid);
+    }
+
+    sent_cursor = transport->sent_frames.size();
+    auto* bulk1 = make_child("Bulk1", 101);
+    auto* bulk2 = make_child("Bulk2", 102);
+    std::vector<lattice::dynamic_object_ref*> bulk_vec;
+    bulk_vec.push_back(bulk1);
+    bulk_vec.push_back(bulk2);
+    ref->add_bulk_in_scope(bulk_vec, "scope:alpha");
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 1u);
+        const auto local_instrs = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(local_instrs.size(), 2u);
+        EXPECT_EQ(local_instrs[0].opcode(), lattice::wire_v2::instr_opcode::insert_object);
+        EXPECT_EQ(local_instrs[1].opcode(), lattice::wire_v2::instr_opcode::insert_object);
+    }
+
+    // 3. Managed property updates: string, increment_int_field, geo_bounds, set_nil(geo_bounds), and scopeKey move (col_id == 0!)
+    sent_cursor = transport->sent_frames.size();
+    parent_ref->set_string("title", "RootV2");
+    parent_ref->increment_int_field("count", 3);
+    parent_ref->set_geo_bounds("area", lattice::geo_bounds(11.0, 22.0, 33.0, 44.0));
+    parent_ref->set_nil("area");
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 4u);
+        const auto u0 = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(u0[0].opcode(), lattice::wire_v2::instr_opcode::update_columns);
+        EXPECT_EQ(std::get<std::string>(std::get<lattice::wire_v2::instr_update_columns>(u0[0].payload).columns[0].value.storage), "RootV2");
+
+        const auto u1 = server_schema.remap_to_local(uploads[1].instructions);
+        ASSERT_EQ(u1[0].opcode(), lattice::wire_v2::instr_opcode::update_columns);
+        EXPECT_EQ(std::get<int64_t>(std::get<lattice::wire_v2::instr_update_columns>(u1[0].payload).columns[0].value.storage), 8);
+
+        const auto u2 = server_schema.remap_to_local(uploads[2].instructions);
+        EXPECT_EQ(std::get<lattice::wire_v2::instr_update_columns>(u2[0].payload).columns[0].value.tag(),
+                  lattice::wire_v2::value_tag::geo_bounds_val);
+
+        const auto u3 = server_schema.remap_to_local(uploads[3].instructions);
+        EXPECT_TRUE(std::get<lattice::wire_v2::instr_update_columns>(u3[0].payload).columns[0].value.is_null());
+    }
+
+    // scopeKey move via managed setter -> UpdateColumns(col_id == 0, "scope:beta") sent under old scope ("scope:alpha")!
+    sent_cursor = transport->sent_frames.size();
+    parent_ref->set_string("scopeKey", "scope:beta");
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 1u);
+        EXPECT_EQ(uploads[0].scope_key, "scope:alpha") << "scopeKey move must upload under previous scopeKey";
+        ASSERT_EQ(uploads[0].instructions.size(), 1u);
+        ASSERT_EQ(uploads[0].instructions[0].opcode(), lattice::wire_v2::instr_opcode::update_columns);
+        const auto& upd = std::get<lattice::wire_v2::instr_update_columns>(uploads[0].instructions[0].payload);
+        ASSERT_EQ(upd.columns.size(), 1u);
+        EXPECT_EQ(upd.columns[0].col_id, 0u);
+        EXPECT_EQ(std::get<std::string>(upd.columns[0].value.storage), "scope:beta");
+    }
+
+    // 4. SetLink clear (typed) + VirtualLink assign/clear (via link_list, matching Swift VirtualLink!)
+    sent_cursor = transport->sent_frames.size();
+    parent_ref->set_nil("primary");
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 1u);
+        const auto local_instrs = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(local_instrs.size(), 1u);
+        ASSERT_EQ(local_instrs[0].opcode(), lattice::wire_v2::instr_opcode::set_link);
+        EXPECT_FALSE(std::get<lattice::wire_v2::instr_set_link>(local_instrs[0].payload).rhs.has_value());
+    }
+
+    sent_cursor = transport->sent_frames.size();
+    auto* vlink_ll = parent_ref->get_link_list("vlink");
+    vlink_ll->push_back(*preserved_child);
+    vlink_ll->clear();
+    delete vlink_ll;
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 2u);
+        const auto set_ins = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(set_ins[0].opcode(), lattice::wire_v2::instr_opcode::set_link);
+        const auto& sl_set = std::get<lattice::wire_v2::instr_set_link>(set_ins[0].payload);
+        ASSERT_TRUE(sl_set.rhs.has_value());
+        EXPECT_EQ(sl_set.rhs->to_string(), preserved_gid);
+        EXPECT_EQ(sl_set.rhs_type_id, local_schema.local_table_id("WireChild"));
+
+        const auto clr_ins = server_schema.remap_to_local(uploads[1].instructions);
+        ASSERT_EQ(clr_ins[0].opcode(), lattice::wire_v2::instr_opcode::set_link);
+        EXPECT_FALSE(std::get<lattice::wire_v2::instr_set_link>(clr_ins[0].payload).rhs.has_value());
+    }
+
+    // 5. LinkList move (preserving fractional ord) + erase
+    sent_cursor = transport->sent_frames.size();
+    auto* items_ll = parent_ref->get_link_list("items");
+    ASSERT_EQ(items_ll->size(), 2u);
+    items_ll->move(1, 0);  // Move ItemB before ItemA
+    items_ll->erase(0);    // Erase ItemB
+    delete items_ll;
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 2u);
+        const auto mv_ins = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(mv_ins[0].opcode(), lattice::wire_v2::instr_opcode::link_list_move);
+        const auto& mv = std::get<lattice::wire_v2::instr_link_list_move>(mv_ins[0].payload);
+        EXPECT_FALSE(mv.link_id.is_nil());
+        EXPECT_FALSE(mv.new_ord.empty());
+
+        const auto er_ins = server_schema.remap_to_local(uploads[1].instructions);
+        ASSERT_EQ(er_ins[0].opcode(), lattice::wire_v2::instr_opcode::link_list_erase);
+        EXPECT_EQ(std::get<lattice::wire_v2::instr_link_list_erase>(er_ins[0].payload).link_id, mv.link_id);
+    }
+
+    // 6. Union update via set_union & GeoList mutations
+    sent_cursor = transport->sent_frames.size();
+    lattice::union_value note_union;
+    note_union.case_name = "note";
+    note_union.set_string("_0", "updated-note");
+    parent_ref->set_union("payload", note_union);
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 1u);
+        const auto ins = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(ins[0].opcode(), lattice::wire_v2::instr_opcode::union_upsert);
+        const auto& uu = std::get<lattice::wire_v2::instr_union_upsert>(ins[0].payload);
+        EXPECT_EQ(uu.case_tag, "note");
+        ASSERT_EQ(uu.fields.size(), 1u);
+        EXPECT_EQ(std::get<std::string>(uu.fields[0].value.storage), "updated-note");
+    }
+
+    sent_cursor = transport->sent_frames.size();
+    auto* geo_ll = parent_ref->get_geo_bounds_list("zones");
+    geo_ll->erase(0);
+    geo_ll->clear();
+    delete geo_ll;
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 2u);
+        const auto g0 = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(g0[0].opcode(), lattice::wire_v2::instr_opcode::geo_list_replace);
+        EXPECT_EQ(std::get<lattice::wire_v2::instr_geo_list_replace>(g0[0].payload).boxes.size(), 1u);
+        const auto g1 = server_schema.remap_to_local(uploads[1].instructions);
+        ASSERT_EQ(g1[0].opcode(), lattice::wire_v2::instr_opcode::geo_list_replace);
+        EXPECT_EQ(std::get<lattice::wire_v2::instr_geo_list_replace>(g1[0].payload).boxes.size(), 0u);
+    }
+
+    // 7. remove & delete_where -> EraseObject
+    sent_cursor = transport->sent_frames.size();
+    ASSERT_TRUE(ref->remove(*bulk1));
+    ASSERT_TRUE(ref->delete_where("WireChild", std::string("name = 'Bulk2'"), {}));
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 2u);
+        const auto e0 = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(e0[0].opcode(), lattice::wire_v2::instr_opcode::erase_object);
+        const auto e1 = server_schema.remap_to_local(uploads[1].instructions);
+        ASSERT_EQ(e1[0].opcode(), lattice::wire_v2::instr_opcode::erase_object);
+    }
+
+    delete parent_ref;
+    delete primary_child;
+    delete list_child_a;
+    delete list_child_b;
+    delete union_leaf;
+    delete preserved_child;
+    delete bulk1;
+    delete bulk2;
+    ref->close();
+    delete ref;
+}
+
+TEST(SyncV2Integration, TransactionBatchingRollbackOfflineCoalescingAndZeroEcho) {
+    TempDir tmp("sync_v2_txn_no_echo");
+    lattice::configuration cfg(tmp.file("store.db"));
+    lattice::lattice_db owner_db(cfg);
+    owner_db.ensure_vec0_table("IntSyncNote", "embedding", 4);
+
+    auto schema = make_int_note_schema();
+    auto transport_owner = std::make_unique<MockSyncV2Transport>();
+    auto* transport = transport_owner.get();
+
+    lattice::sync_v2_config sync_cfg;
+    sync_cfg.websocket_url = "wss://sync.example.test/v2";
+    sync_cfg.client_id = "txn-client";
+    sync_cfg.initial_scopes = {"scope:work"};
+
+    lattice::synchronizer_v2 sync(owner_db, schema, sync_cfg, std::move(transport_owner));
+
+    // 1. Offline coalescing (before connect): 1 add + 3 streaming title updates -> 1 coalesced outbox row!
+    auto offline_note = owner_db.scoped("scope:work").add(IntSyncNote{
+        "v0", "body0", pack_floats({1.0f, 0.0f, 0.0f, 0.0f}), {1.0, 2.0, 1.0, 2.0}
+    });
+    offline_note.title = "v1";
+    offline_note.title = "v2";
+    offline_note.title = "v3";
+    EXPECT_EQ(lattice::outbox_v2::count(owner_db.db(), "scope:work"), 1);
+    {
+        const auto rows = lattice::outbox_v2::read_all(owner_db.db(), "scope:work");
+        ASSERT_EQ(rows.size(), 1u);
+        ASSERT_EQ(rows[0].instructions.size(), 1u);
+        ASSERT_EQ(rows[0].instructions[0].opcode(), lattice::wire_v2::instr_opcode::insert_object);
+        const auto& io = std::get<lattice::wire_v2::instr_insert_object>(rows[0].instructions[0].payload);
+        const uint64_t title_cid = schema.local_col_id("IntSyncNote", "title");
+        std::string coalesced_title;
+        for (const auto& c : io.columns) {
+            if (c.col_id == title_cid) coalesced_title = std::get<std::string>(c.value.storage);
+        }
+        EXPECT_EQ(coalesced_title, "v3");
+    }
+
+    // Connect & drain offline outbox; ACK it so outbox drops to 0.
+    sync.connect();
+    transport->deliver_from_server(make_hello_ack(schema, lattice::pack_hlc(1735689600000ULL, 1)));
+    const auto initial_uploads = collect_upload_txs(*transport, 0);
+    ASSERT_EQ(initial_uploads.size(), 1u);
+    {
+        lattice::wire_v2::frame ack_f;
+        ack_f.flags = lattice::wire_v2::kFlagIntern;
+        ack_f.message = lattice::wire_v2::msg_ack{
+            initial_uploads[0].tx_id, "scope:work", 1, lattice::pack_hlc(1735689600100ULL, 1)};
+        transport->deliver_from_server(ack_f);
+    }
+    ASSERT_EQ(lattice::outbox_v2::count(owner_db.db()), 0);
+
+    // 2. Explicit begin_transaction() / commit() batches multiple writes into ONE outbox tx & ONE UPLOAD_TX!
+    size_t sent_cursor = transport->sent_frames.size();
+    owner_db.db().begin_transaction();
+    auto tx_a = owner_db.scoped("scope:work").add(IntSyncNote{
+        "TxA", "a", pack_floats({0.0f, 1.0f, 0.0f, 0.0f}), {2.0, 3.0, 2.0, 3.0}
+    });
+    auto tx_b = owner_db.scoped("scope:work").add(IntSyncNote{
+        "TxB", "b", pack_floats({0.0f, 0.0f, 1.0f, 0.0f}), {3.0, 4.0, 3.0, 4.0}
+    });
+    tx_a.title = "TxA-updated";
+    // Before commit: zero UPLOAD_TX sent!
+    EXPECT_TRUE(collect_upload_txs(*transport, sent_cursor).empty());
+    owner_db.db().commit();
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 1u) << "Explicit transaction must emit ONE UPLOAD_TX on commit";
+        EXPECT_EQ(uploads[0].instructions.size(), 2u);
+        lattice::wire_v2::frame ack_f;
+        ack_f.flags = lattice::wire_v2::kFlagIntern;
+        ack_f.message = lattice::wire_v2::msg_ack{
+            uploads[0].tx_id, "scope:work", 2, lattice::pack_hlc(1735689600200ULL, 1)};
+        transport->deliver_from_server(ack_f);
+    }
+    ASSERT_EQ(lattice::outbox_v2::count(owner_db.db()), 0);
+
+    // 3. Explicit begin_transaction() / rollback() emits ZERO outbox rows and ZERO UPLOAD_TX!
+    sent_cursor = transport->sent_frames.size();
+    owner_db.db().begin_transaction();
+    auto rolled = owner_db.scoped("scope:work").add(IntSyncNote{
+        "RolledBack", "nope", pack_floats({1.0f, 1.0f, 0.0f, 0.0f}), {0.0, 1.0, 0.0, 1.0}
+    });
+    tx_b.title = "RolledBackEdit";
+    owner_db.db().rollback();
+    EXPECT_EQ(lattice::outbox_v2::count(owner_db.db()), 0);
+    EXPECT_TRUE(collect_upload_txs(*transport, sent_cursor).empty());
+    EXPECT_EQ(tx_b.title.detach(), "TxB");
+
+    // 4. Remote STREAM_TX, BOOTSTRAP_END, evict_scope, and _SyncControl.disabled == 1 emit ZERO echoes!
+    sent_cursor = transport->sent_frames.size();
+    {
+        const l_uuid remote_gid = l_uuid::generate();
+        lattice::wire_v2::frame f;
+        f.flags = lattice::wire_v2::kFlagIntern;
+        f.message = lattice::wire_v2::msg_stream_tx{
+            "scope:work", 3, lattice::pack_hlc(1735689600300ULL, 1), 999u,
+            {make_note_insert(schema, remote_gid, lattice::pack_hlc(1735689600300ULL, 1), 999u,
+                              "RemoteStream", "streamed", {0.5f, 0.5f, 0.0f, 0.0f}, {4.0, 5.0, 4.0, 5.0})}};
+        transport->deliver_from_server(f);
+    }
+    {
+        const l_uuid boot_gid = l_uuid::generate();
+        lattice::wire_v2::frame fb, fc, fe;
+        fb.flags = fc.flags = fe.flags = lattice::wire_v2::kFlagIntern;
+        fb.message = lattice::wire_v2::msg_bootstrap_begin{"scope:boot", 10, lattice::pack_hlc(1735689600400ULL, 1), 1};
+        fc.message = lattice::wire_v2::msg_bootstrap_chunk{
+            "scope:boot", 0,
+            {make_note_insert(schema, boot_gid, lattice::pack_hlc(1735689600400ULL, 1), 888u,
+                              "BootNote", "booted", {0.0f, 0.0f, 0.0f, 1.0f}, {6.0, 7.0, 6.0, 7.0})}};
+        fe.message = lattice::wire_v2::msg_bootstrap_end{"scope:boot", 10};
+        transport->deliver_from_server(fb);
+        transport->deliver_from_server(fc);
+        transport->deliver_from_server(fe);
+    }
+    sync.evict_scope("scope:boot");
+    // _SyncControl.disabled == 1 must suppress local capture too
+    owner_db.db().execute("UPDATE main._SyncControl SET disabled = 1 WHERE id = 1");
+    owner_db.scoped("scope:work").add(IntSyncNote{
+        "Suppressed", "suppressed", pack_floats({1.0f, 0.0f, 0.0f, 1.0f}), {8.0, 9.0, 8.0, 9.0}
+    });
+    owner_db.db().execute("UPDATE main._SyncControl SET disabled = 0 WHERE id = 1");
+
+    EXPECT_EQ(lattice::outbox_v2::count(owner_db.db()), 0)
+        << "STREAM_TX, BOOTSTRAP_END, evict_scope, and _SyncControl.disabled==1 must never echo into outbox";
+    EXPECT_TRUE(collect_upload_txs(*transport, sent_cursor).empty());
+}
+
+TEST(SyncV2Integration, ReservedColIdZeroScopeKeyInBootstrapScopeEnterAndUpdateColumns) {
+    TempDir tmp("sync_v2_col0_scopekey");
+    lattice::configuration cfg(tmp.file("col0.db"));
+    lattice::lattice_db owner_db(cfg);
+    owner_db.ensure_vec0_table("IntSyncNote", "embedding", 4);
+
+    auto schema = make_int_note_schema();
+    constexpr uint64_t kTidOff = 41;
+    constexpr uint64_t kCidOff = 19;
+    auto hello_ack = make_offset_hello_ack(schema, lattice::pack_hlc(1735689600000ULL, 1), kTidOff, kCidOff);
+
+    // 1. Unit-level verification of schema_intern_map reserving col_id == 0 <-> "scopeKey"
+    auto mapped_schema = schema;
+    mapped_schema.apply_server_map(std::get<lattice::wire_v2::msg_hello_ack>(hello_ack.message).tables);
+    const uint64_t local_tid = mapped_schema.local_table_id("IntSyncNote");
+    const uint64_t server_tid = mapped_schema.server_table_id_for_local(local_tid);
+    ASSERT_EQ(server_tid, local_tid + kTidOff);
+    EXPECT_EQ(mapped_schema.server_col_id_for_local(local_tid, 0), 0u);
+    EXPECT_EQ(mapped_schema.local_col_id_for_server(server_tid, 0), 0u);
+    EXPECT_EQ(mapped_schema.col_name_by_local_id(local_tid, 0), std::optional<std::string>{"scopeKey"});
+    EXPECT_EQ(mapped_schema.col_name_by_server_id(server_tid, 0), std::optional<std::string>{"scopeKey"});
+
+    auto transport_owner = std::make_unique<MockSyncV2Transport>();
+    auto* transport = transport_owner.get();
+    lattice::sync_v2_config sync_cfg;
+    sync_cfg.websocket_url = "wss://sync.example.test/v2";
+    sync_cfg.client_id = "col0-client";
+    sync_cfg.initial_scopes = {"scope:alpha"};
+
+    lattice::synchronizer_v2 sync(owner_db, schema, sync_cfg, std::move(transport_owner));
+    std::string sync_err;
+    sync.set_on_error([&](const std::string& e) { sync_err = e; });
+    sync.connect();
+    transport->deliver_from_server(hello_ack);
+    ASSERT_TRUE(sync.is_ready());
+
+    const uint64_t title_scid = mapped_schema.server_col_id_for_local(
+        local_tid, mapped_schema.local_col_id("IntSyncNote", "title"));
+    const uint64_t body_scid = mapped_schema.server_col_id_for_local(
+        local_tid, mapped_schema.local_col_id("IntSyncNote", "body"));
+    const uint64_t emb_scid = mapped_schema.server_col_id_for_local(
+        local_tid, mapped_schema.local_col_id("IntSyncNote", "embedding"));
+    const uint64_t area_scid = mapped_schema.server_col_id_for_local(
+        local_tid, mapped_schema.local_col_id("IntSyncNote", "area"));
+    ASSERT_NE(title_scid, 0u);
+    ASSERT_NE(emb_scid, 0u);
+
+    // 2. BOOTSTRAP_CHUNK InsertObject WITH col_id == 0 ("scopeKey") must apply cleanly (zero duplicate scopeKey SQL error!)
+    const l_uuid row1_gid = l_uuid::generate();
+    const lattice::hlc_t t1 = lattice::pack_hlc(1735689600100ULL, 1);
+    {
+        lattice::wire_v2::instr_insert_object ins;
+        ins.table_id = server_tid;
+        ins.global_id = row1_gid;
+        ins.insert_hlc = t1;
+        ins.actor_hash = 42u;
+        ins.columns = {
+            {0u, lattice::wire_v2::wire_value(std::string("scope:alpha")), t1, 42u},
+            {title_scid, lattice::wire_v2::wire_value(std::string("BootCol0")), t1, 42u},
+            {body_scid, lattice::wire_v2::wire_value(std::string("hello")), t1, 42u},
+            {emb_scid, lattice::wire_v2::wire_value(lattice::wire_v2::float32_vec{{1.0f, 0.0f, 0.0f, 0.0f}}), t1, 42u},
+            {area_scid, lattice::wire_v2::wire_value(lattice::geo_bounds(1.0, 2.0, 3.0, 4.0)), t1, 42u},
+        };
+        lattice::wire_v2::frame fb, fc, fe;
+        fb.flags = fc.flags = fe.flags = lattice::wire_v2::kFlagIntern;
+        fb.message = lattice::wire_v2::msg_bootstrap_begin{"scope:alpha", 1, t1, 1};
+        fc.message = lattice::wire_v2::msg_bootstrap_chunk{"scope:alpha", 0, {lattice::wire_v2::instruction{ins}}};
+        fe.message = lattice::wire_v2::msg_bootstrap_end{"scope:alpha", 1};
+        transport->deliver_from_server(fb);
+        transport->deliver_from_server(fc);
+        transport->deliver_from_server(fe);
+    }
+    EXPECT_TRUE(sync_err.empty()) << sync_err;
+    EXPECT_EQ(owner_db.scoped("scope:alpha").count<IntSyncNote>(), 1u);
+
+    // 3. ScopeEnter WITH col_id == 0 on BOTH a live row (row1 -> scope:beta) AND a new row (row2 -> scope:beta)
+    const l_uuid row2_gid = l_uuid::generate();
+    const lattice::hlc_t t2 = lattice::pack_hlc(1735689600200ULL, 1);
+    {
+        lattice::wire_v2::instr_scope_enter se_live;
+        se_live.table_id = server_tid;
+        se_live.global_id = row1_gid;
+        se_live.enter_hlc = t2;
+        se_live.actor_hash = 42u;
+        se_live.columns = {
+            {0u, lattice::wire_v2::wire_value(std::string("scope:beta")), t2, 42u},
+            {title_scid, lattice::wire_v2::wire_value(std::string("MovedLive")), t2, 42u},
+        };
+        lattice::wire_v2::instr_scope_enter se_new;
+        se_new.table_id = server_tid;
+        se_new.global_id = row2_gid;
+        se_new.enter_hlc = t2;
+        se_new.actor_hash = 42u;
+        se_new.columns = {
+            {0u, lattice::wire_v2::wire_value(std::string("scope:beta")), t2, 42u},
+            {title_scid, lattice::wire_v2::wire_value(std::string("EnteredNew")), t2, 42u},
+            {body_scid, lattice::wire_v2::wire_value(std::string("world")), t2, 42u},
+            {emb_scid, lattice::wire_v2::wire_value(lattice::wire_v2::float32_vec{{0.0f, 1.0f, 0.0f, 0.0f}}), t2, 42u},
+            {area_scid, lattice::wire_v2::wire_value(lattice::geo_bounds(5.0, 6.0, 7.0, 8.0)), t2, 42u},
+        };
+        lattice::wire_v2::frame f;
+        f.flags = lattice::wire_v2::kFlagIntern;
+        f.message = lattice::wire_v2::msg_stream_tx{
+            "scope:beta", 1, t2, 42u,
+            {lattice::wire_v2::instruction{se_live}, lattice::wire_v2::instruction{se_new}}};
+        transport->deliver_from_server(f);
+    }
+    EXPECT_TRUE(sync_err.empty()) << sync_err;
+    EXPECT_EQ(owner_db.scoped("scope:alpha").count<IntSyncNote>(), 0u);
+    EXPECT_EQ(owner_db.scoped("scope:beta").count<IntSyncNote>(), 2u);
+
+    // 4. UpdateColumns with col_id == 0: newer HLC wins, stale HLC is rejected by LWW!
+    const lattice::hlc_t t3 = lattice::pack_hlc(1735689600300ULL, 1);
+    const lattice::hlc_t t_stale = lattice::pack_hlc(1735689600150ULL, 1);
+    {
+        lattice::wire_v2::instr_update_columns upd_win;
+        upd_win.table_id = server_tid;
+        upd_win.global_id = row1_gid;
+        upd_win.columns = {{0u, lattice::wire_v2::wire_value(std::string("scope:gamma")), t3, 42u}};
+
+        lattice::wire_v2::instr_update_columns upd_stale;
+        upd_stale.table_id = server_tid;
+        upd_stale.global_id = row1_gid;
+        upd_stale.columns = {{0u, lattice::wire_v2::wire_value(std::string("scope:stale")), t_stale, 42u}};
+
+        lattice::wire_v2::frame f;
+        f.flags = lattice::wire_v2::kFlagIntern;
+        f.message = lattice::wire_v2::msg_stream_tx{
+            "scope:gamma", 1, t3, 42u,
+            {lattice::wire_v2::instruction{upd_win}, lattice::wire_v2::instruction{upd_stale}}};
+        transport->deliver_from_server(f);
+    }
+    EXPECT_TRUE(sync_err.empty()) << sync_err;
+    EXPECT_EQ(owner_db.scoped("scope:gamma").count<IntSyncNote>(), 1u);
+    EXPECT_EQ(owner_db.scoped("scope:stale").count<IntSyncNote>(), 0u);
+    EXPECT_EQ(owner_db.scoped("scope:beta").count<IntSyncNote>(), 1u);
+}
+
+TEST(SyncV2Integration, HandleScopeRevokedBridgeCallbackAndLiveObserverInvalidation) {
+    TempDir tmp("sync_v2_revoke_live");
+    auto factory = std::make_shared<ScopedMockNetworkFactory>();
+    factory->install(factory);
+
+    const auto doc_schema = make_bridge_doc_schema();
+    lattice::SchemaVector schemas = {doc_schema};
+
+    lattice::swift_configuration owner_cfg;
+    owner_cfg.path = tmp.file("revoke_live.db");
+    owner_cfg.local_history = lattice::local_history_config::bounded_header_ring(64);
+    auto* owner_ref = lattice::swift_lattice_ref::create(owner_cfg, schemas);
+    ASSERT_NE(owner_ref, nullptr);
+
+    // Distinct peer handle on the same SQLite file to verify header-ring wake row invalidation
+    lattice::swift_configuration peer_cfg;
+    peer_cfg.path = tmp.sibling_file("revoke_live.db");
+    peer_cfg.local_history = lattice::local_history_config::bounded_header_ring(64);
+    auto* peer_ref = lattice::swift_lattice_ref::create(peer_cfg, schemas);
+    ASSERT_NE(peer_ref, nullptr);
+    if (auto* notifier = lattice::instance_registry::instance().get_or_create_notifier(peer_cfg.path)) {
+        notifier->stop_listening();
+    }
+
+    struct RevokedCapture {
+        std::string scope_key;
+        int32_t reason = -1;
+        std::string message;
+        int calls = 0;
+    } revoked_cap;
+    owner_ref->sync_v2_set_on_scope_revoked(
+        &revoked_cap,
+        [](void* ctx, const char* sk, int32_t reason, const char* msg) {
+            auto* c = static_cast<RevokedCapture*>(ctx);
+            c->scope_key = sk ? sk : "";
+            c->reason = reason;
+            c->message = msg ? msg : "";
+            ++c->calls;
+        },
+        nullptr);
+
+    struct ScopeStateCapture {
+        std::string scope_key;
+        int32_t status = -1;
+        uint64_t watermark = 999;
+        std::string message;
+        int calls = 0;
+    } state_cap;
+    owner_ref->sync_v2_set_on_scope_state(
+        &state_cap,
+        [](void* ctx, const char* sk, int32_t st, uint64_t wm, const char* msg) {
+            auto* c = static_cast<ScopeStateCapture*>(ctx);
+            c->scope_key = sk ? sk : "";
+            c->status = st;
+            c->watermark = wm;
+            c->message = msg ? msg : "";
+            ++c->calls;
+        },
+        nullptr);
+
+    lattice::swift_sync_v2_config v2_cfg;
+    v2_cfg.wss_endpoint = "wss://sync.example.test/v2";
+    v2_cfg.client_id = "revoke-bridge-client";
+    ASSERT_TRUE(owner_ref->enable_sync_v2(v2_cfg));
+    auto* transport = factory->last_transport;
+    ASSERT_NE(transport, nullptr);
+    auto schema = owner_ref->get()->build_sync_v2_schema_map();
+    transport->deliver_from_server(make_hello_ack(schema, lattice::pack_hlc(1735689600000ULL, 1)));
+    ASSERT_TRUE(owner_ref->is_sync_v2_connected());
+
+    // Populate scope:revoked and sibling scope:keep
+    auto* doc_revoked = make_bridge_doc_ref(doc_schema.properties, "SecretDoc", {1.0f, 0.0f, 0.0f, 0.0f});
+    auto* doc_keep = make_bridge_doc_ref(doc_schema.properties, "KeepDoc", {0.0f, 1.0f, 0.0f, 0.0f});
+    lattice::cxx_error err;
+    owner_ref->add_in_scope(*doc_revoked, "scope:revoked", err);
+    ASSERT_TRUE(err.msg.empty()) << err.msg;
+    owner_ref->add_in_scope(*doc_keep, "scope:keep", err);
+    ASSERT_TRUE(err.msg.empty()) << err.msg;
+
+    // Register scoped table observers on BOTH owner_ref and sibling peer_ref
+    std::atomic<int> owner_revoked_obs{0};
+    std::atomic<int> owner_keep_obs{0};
+    std::atomic<int> peer_revoked_obs{0};
+    std::atomic<int> peer_keep_obs{0};
+
+    auto obs_cb = [](void* ctx, const char* const*, const int64_t*, const char* const*, size_t count) {
+        if (count > 0) static_cast<std::atomic<int>*>(ctx)->fetch_add(1, std::memory_order_relaxed);
+    };
+    const uint64_t t1 = owner_ref->add_scoped_table_observer("scope:revoked", "BridgeScopedDoc", &owner_revoked_obs, obs_cb, nullptr);
+    const uint64_t t2 = owner_ref->add_scoped_table_observer("scope:keep", "BridgeScopedDoc", &owner_keep_obs, obs_cb, nullptr);
+    const uint64_t t3 = peer_ref->add_scoped_table_observer("scope:revoked", "BridgeScopedDoc", &peer_revoked_obs, obs_cb, nullptr);
+    const uint64_t t4 = peer_ref->add_scoped_table_observer("scope:keep", "BridgeScopedDoc", &peer_keep_obs, obs_cb, nullptr);
+
+    // Advance peer cursor before revocation so we observe strictly the revocation wake row
+    peer_ref->get()->handle_cross_process_notification();
+    owner_revoked_obs.store(0);
+    owner_keep_obs.store(0);
+    peer_revoked_obs.store(0);
+    peer_keep_obs.store(0);
+
+    // Server sends live SCOPE_REVOKED for scope:revoked
+    {
+        lattice::wire_v2::frame f;
+        f.flags = lattice::wire_v2::kFlagIntern;
+        f.message = lattice::wire_v2::msg_scope_revoked{
+            "scope:revoked",
+            lattice::wire_v2::scope_revoked_reason::access_revoked,
+            "access revoked live"};
+        transport->deliver_from_server(f);
+    }
+
+    // 1. Bridge callbacks fired with exact payload
+    EXPECT_EQ(revoked_cap.calls, 1);
+    EXPECT_EQ(revoked_cap.scope_key, "scope:revoked");
+    EXPECT_EQ(revoked_cap.reason, static_cast<int32_t>(lattice::wire_v2::scope_revoked_reason::access_revoked));
+    EXPECT_EQ(revoked_cap.message, "access revoked live");
+
+    EXPECT_EQ(state_cap.calls, 1);
+    EXPECT_EQ(state_cap.scope_key, "scope:revoked");
+    EXPECT_EQ(state_cap.status, static_cast<int32_t>(lattice::wire_v2::sub_status::denied_policy));
+    EXPECT_EQ(state_cap.watermark, 0u);
+    EXPECT_EQ(state_cap.message, "access revoked live");
+
+    // 2. Local data & outbox purged for scope:revoked; scope:keep untouched
+    EXPECT_EQ(scalar_int(owner_ref->get()->db(),
+                         "SELECT COUNT(*) FROM BridgeScopedDoc WHERE scopeKey='scope:revoked'"), 0);
+    EXPECT_EQ(scalar_int(owner_ref->get()->db(),
+                         "SELECT COUNT(*) FROM BridgeScopedDoc WHERE scopeKey='scope:keep'"), 1);
+    EXPECT_EQ(scalar_int(owner_ref->get()->db(),
+                         "SELECT COUNT(*) FROM _lattice_sync_outbox_v2 WHERE scope_key='scope:revoked'"), 0);
+
+    // 3. Same-process scoped observer for the revoked scope woke immediately
+    EXPECT_GE(owner_revoked_obs.load(), 1);
+
+    // 4. Compact header-ring wake row emitted in AuditLog and wakes sibling peer's scoped observer!
+    EXPECT_GE(scalar_int(owner_ref->get()->db(),
+                         "SELECT COUNT(*) FROM AuditLog WHERE tableName='BridgeScopedDoc' "
+                         "AND operation='UPDATE' AND rowId=0 AND globalRowId='' AND isFromRemote=1"), 1);
+    peer_ref->get()->handle_cross_process_notification();
+    EXPECT_GE(peer_revoked_obs.load(), 1);
+    EXPECT_EQ(scalar_int(peer_ref->get()->db(),
+                         "SELECT COUNT(*) FROM BridgeScopedDoc WHERE scopeKey='scope:revoked'"), 0);
+
+    owner_ref->remove_scoped_table_observer(t1);
+    owner_ref->remove_scoped_table_observer(t2);
+    peer_ref->remove_scoped_table_observer(t3);
+    peer_ref->remove_scoped_table_observer(t4);
+    delete doc_revoked;
+    delete doc_keep;
+    peer_ref->close();
+    delete peer_ref;
+    owner_ref->close();
+    delete owner_ref;
 }
 
 }  // namespace

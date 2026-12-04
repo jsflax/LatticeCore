@@ -112,6 +112,11 @@ struct managed_base {
 
     // Called by LATTICE_BIND_PROP macro - implementation below after model_base
     void bind_to_parent(model_base* parent, const char* prop_name);
+
+    // Persists a single column (or 4-column geo_bounds) update and emits Sync v2
+    // UpdateColumns atomically when Sync v2 capture is enabled. Defined in lattice.cpp.
+    void update_column_value(const column_value_t& val);
+    void update_geo_bounds_value(const std::optional<geo_bounds>& val);
 };
 
 // ============================================================================
@@ -198,12 +203,14 @@ public:
 
     virtual void set_value(const std::string& name, const column_value_t& value) {
         if (is_managed()) {
-            db_->update(table_name_, id_, {{name, value}});
+            persist_column_value_to_db(name, value);
         }
         unmanaged_values_[name] = value;
         // Notify observers of property change
         notify_property_change(name);
     }
+
+    void persist_column_value_to_db(const std::string& name, const column_value_t& value);
 
     void set_schema(const std::string& table,
                     std::vector<std::string> prop_names,
@@ -304,7 +311,7 @@ struct CONFORMS_TO_MANAGED managed<int64_t> : managed_base {
 
     managed& operator=(int64_t v) SWIFT_NAME(set(_:)) {
         if (is_bound()) {
-            db->update(table_name, row_id, {{column_name, v}});
+            update_column_value(v);
         }
         unmanaged_value = v;
         return *this;
@@ -343,7 +350,7 @@ struct CONFORMS_TO_MANAGED managed<int> : managed_base {
 
     managed& operator=(int v) SWIFT_NAME(set(_:)) {
         if (is_bound()) {
-            db->update(table_name, row_id, {{column_name, static_cast<int64_t>(v)}});
+            update_column_value(static_cast<int64_t>(v));
         }
         unmanaged_value = v;
         return *this;
@@ -380,7 +387,7 @@ struct CONFORMS_TO_MANAGED managed<double> : managed_base {
     
     managed& operator=(double v) SWIFT_NAME(set(_:)) {
         if (is_bound()) {
-            db->update(table_name, row_id, {{column_name, v}});
+            update_column_value(v);
         }
         unmanaged_value = v;
         return *this;
@@ -417,7 +424,7 @@ struct CONFORMS_TO_MANAGED managed<float> : managed_base {
 
     managed& operator=(float v) SWIFT_NAME(set(_:)) {
         if (is_bound()) {
-            db->update(table_name, row_id, {{column_name, static_cast<double>(v)}});
+            update_column_value(static_cast<double>(v));
         }
         unmanaged_value = v;
         return *this;
@@ -454,7 +461,7 @@ struct CONFORMS_TO_MANAGED managed<bool> : managed_base {
 
     managed& operator=(bool v) SWIFT_NAME(set(_:)) {
         if (is_bound()) {
-            db->update(table_name, row_id, {{column_name, static_cast<int64_t>(v ? 1 : 0)}});
+            update_column_value(static_cast<int64_t>(v ? 1 : 0));
         }
         unmanaged_value = v;
         return *this;
@@ -509,7 +516,7 @@ struct CONFORMS_TO_MANAGED managed<std::string> : managed_base {
     
     managed& operator=(std::string v) SWIFT_NAME(set(_:)) {
         if (is_bound()) {
-            db->update(table_name, row_id, {{column_name, v}});
+            update_column_value(v);
         }
         unmanaged_value = v;
         return *this;
@@ -546,7 +553,7 @@ struct CONFORMS_TO_MANAGED managed<timestamp_t> : managed_base {
 
     managed& operator=(timestamp_t v) SWIFT_NAME(set(_:)) {
         if (is_bound()) {
-            db->update(table_name, row_id, {{column_name, detail::to_column_value(v)}});
+            update_column_value(detail::to_column_value(v));
         }
         unmanaged_value = v;
         return *this;
@@ -585,7 +592,7 @@ struct CONFORMS_TO_MANAGED managed<uuid_t> : managed_base {
 
     managed& operator=(const uuid_t& v) SWIFT_NAME(set(_:)) {
         if (is_bound()) {
-            db->update(table_name, row_id, {{column_name, detail::to_column_value(v)}});
+            update_column_value(detail::to_column_value(v));
         }
         unmanaged_value = v;
         return *this;
@@ -659,12 +666,7 @@ struct CONFORMS_TO_MANAGED managed<geo_bounds> : managed_base {
 
     managed& operator=(const geo_bounds& v) SWIFT_NAME(set(_:)) {
         if (is_bound()) {
-            db->update(table_name, row_id, {
-                {col_min_lat(), v.min_lat},
-                {col_max_lat(), v.max_lat},
-                {col_min_lon(), v.min_lon},
-                {col_max_lon(), v.max_lon}
-            });
+            update_geo_bounds_value(v);
             // R*Tree stays in sync via triggers
         }
         unmanaged_value = v;
@@ -761,21 +763,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<std::optional<geo_bounds>> : managed
 
     managed& operator=(std::optional<geo_bounds> v) SWIFT_NAME(set(_:)) {
         if (is_bound()) {
-            if (v) {
-                db->update(table_name, row_id, {
-                    {col_min_lat(), v->min_lat},
-                    {col_max_lat(), v->max_lat},
-                    {col_min_lon(), v->min_lon},
-                    {col_max_lon(), v->max_lon}
-                });
-            } else {
-                db->update(table_name, row_id, {
-                    {col_min_lat(), nullptr},
-                    {col_max_lat(), nullptr},
-                    {col_min_lon(), nullptr},
-                    {col_max_lon(), nullptr}
-                });
-            }
+            update_geo_bounds_value(v);
         }
         unmanaged_value = v;
         return *this;
@@ -783,12 +771,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<std::optional<geo_bounds>> : managed
 
     managed& operator=(std::nullopt_t) {
         if (is_bound()) {
-            db->update(table_name, row_id, {
-                {col_min_lat(), nullptr},
-                {col_max_lat(), nullptr},
-                {col_min_lon(), nullptr},
-                {col_max_lon(), nullptr}
-            });
+            update_geo_bounds_value(std::nullopt);
         }
         unmanaged_value = std::nullopt;
         return *this;
@@ -1041,25 +1024,8 @@ struct CONFORMS_TO_MANAGED managed<geo_bounds*> : managed_base {
 
     operator geo_bounds() const SWIFT_NAME(get()) { return detach(); }
 
-    // Assignment updates the database row
-    managed& operator=(const geo_bounds& v) SWIFT_NAME(set(_:)) {
-        if (is_bound()) {
-            db->update(list_table_, list_row_id_, {
-                {"minLat", v.min_lat},
-                {"maxLat", v.max_lat},
-                {"minLon", v.min_lon},
-                {"maxLon", v.max_lon}
-            });
-            // Update R*Tree if it exists
-            if (db->table_exists(rtree_table_)) {
-                db->execute("UPDATE " + rtree_table_ + " SET minLat = ?, maxLat = ?, minLon = ?, maxLon = ? WHERE id = ?",
-                    {v.min_lat, v.max_lat, v.min_lon, v.max_lon, list_row_id_});
-            }
-        }
-        cached_value_ = v;
-        is_loaded_ = true;
-        return *this;
-    }
+    // Assignment updates the database row (defined in lattice.cpp so Sync v2 capture runs atomically)
+    managed& operator=(const geo_bounds& v) SWIFT_NAME(set(_:));
 
     // Accessors for geo_bounds fields
     double min_lat() const { return detach().min_lat; }
@@ -1268,10 +1234,10 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<std::optional<T>> : managed_base {
                     
                 } else {
                     column_value_t cv = detail::to_column_value(*v);
-                    db->update(table_name, row_id, {{column_name, cv}});
+                    update_column_value(cv);
                 }
             } else {
-                db->update(table_name, row_id, {{column_name, nullptr}});
+                update_column_value(nullptr);
             }
         } else {
             unmanaged_value = v;
@@ -1281,7 +1247,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<std::optional<T>> : managed_base {
 
     managed& operator=(std::nullopt_t) {
         if (is_bound()) {
-            db->update(table_name, row_id, {{column_name, nullptr}});
+            update_column_value(nullptr);
         } else {
             unmanaged_value = std::nullopt;
         }
@@ -1290,7 +1256,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<std::optional<T>> : managed_base {
 
     void set_nil() {
         if (is_bound()) {
-            db->update(table_name, row_id, {{column_name, nullptr}});
+            update_column_value(nullptr);
         } else {
             unmanaged_value = std::nullopt;
         }
@@ -1420,8 +1386,7 @@ struct CONFORMS_TO_MANAGED managed<std::vector<T>, std::enable_if_t<is_primitive
         if (!is_bound()) return;
 
         std::string json_str = nlohmann::json(val).dump();
-        std::string sql = "UPDATE " + table_name + " SET " + column_name + " = ? WHERE id = ?";
-        db->execute(sql, {json_str, row_id});
+        update_column_value(json_str);
     }
 
     // Assignment operator
@@ -1537,6 +1502,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<T*, std::enable_if_t<is_model<T>::va
     global_id_t parent_global_id_;
     std::string link_table_;
     std::string target_table_;  // For dynamic objects where schema().table_name is empty
+    bool is_virtual_ = false;
 
     // Dummy unmanaged_value for macro compatibility (never used)
     std::nullptr_t unmanaged_value = nullptr;
@@ -1562,10 +1528,19 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<T*, std::enable_if_t<is_model<T>::va
         row_id = parent->id_;
         scope_key_ = parent->scope_key_.empty() ? std::string(kDefaultScopeKey) : parent->scope_key_;
         parent_global_id_ = parent->global_id_;
-        // Compute link table name: _ParentTable_ChildTable_propName
-        link_table_ = "_" + parent->table_name_ + "_" +
-                      p.target_table + "_" + p.name;
-        target_table_ = p.target_table;
+        if (p.kind == property_kind::virtual_link) {
+            is_virtual_ = true;
+            link_table_ = (!p.link_table.empty() && p.link_table[0] == '_')
+                ? p.link_table
+                : ("_" + parent->table_name_ + "_" + p.name);
+            target_table_ = p.target_table;
+        } else {
+            is_virtual_ = false;
+            link_table_ = (!p.link_table.empty() && p.link_table[0] == '_')
+                ? p.link_table
+                : ("_" + parent->table_name_ + "_" + p.target_table + "_" + p.name);
+            target_table_ = p.target_table;
+        }
     }
 
     // Overload for LATTICE_SCHEMA macro (takes prop name string)
@@ -1622,8 +1597,8 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<T*, std::enable_if_t<is_model<T>::va
 
 private:
     std::optional<global_id_t> get_linked_id() const;
-    void set_link(const global_id_t& child_global_id);
-    void clear_link();
+    void set_link(const global_id_t& child_global_id, const std::string& child_table = "");
+    void clear_link(bool emit_capture = true);
     void load_if_needed() const;
 };
 
@@ -1683,14 +1658,17 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<std::vector<T*>, std::enable_if_t<is
         parent_global_id_ = parent->global_id_;
         if (p.kind == property_kind::virtual_list || p.kind == property_kind::virtual_link) {
             is_virtual_ = true;
-            // Virtual list: _ParentTable_propName (no target table component)
-            link_table_ = "_" + parent->table_name_ + "_" + p.name;
+            // Virtual list/link: _ParentTable_propName (no target table component)
+            link_table_ = (!p.link_table.empty() && p.link_table[0] == '_')
+                ? p.link_table
+                : ("_" + parent->table_name_ + "_" + p.name);
             target_table_ = "";  // no single target table
         } else {
             is_virtual_ = false;
             // Regular list: _ParentTable_ChildTable_propName
-            link_table_ = "_" + parent->table_name_ + "_" +
-                          p.target_table + "_" + p.name;
+            link_table_ = (!p.link_table.empty() && p.link_table[0] == '_')
+                ? p.link_table
+                : ("_" + parent->table_name_ + "_" + p.target_table + "_" + p.name);
             target_table_ = p.target_table;
         }
     }
@@ -1718,9 +1696,10 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<std::vector<T*>, std::enable_if_t<is
     /// reading past the end of cached_objects_ (undefined behavior).
     void checked_load(size_t index) const;
 
-    // Add items - implemented in lattice.hpp
+    // Add/reorder/remove items - implemented in lattice.hpp
     void push_back(const T& obj);       // trip.destinations.push_back(Destination{...})
     void push_back(managed<T>* obj);
+    void move(size_t from_index, size_t to_index);
     void erase(managed<T>* obj);
     void clear();
 
@@ -1797,7 +1776,8 @@ private:
     friend class element_proxy;
     std::vector<global_id_t> get_linked_ids() const;
     void add_link(const global_id_t& child_global_id);
-    void replace_link_at(size_t index, const global_id_t& new_child_global_id);
+    void replace_link_at(size_t index, const global_id_t& new_child_global_id,
+                         const std::string& new_child_table = "");
     void load_if_needed() const;
 };
 

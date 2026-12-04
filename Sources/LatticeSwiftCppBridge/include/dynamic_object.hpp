@@ -284,10 +284,34 @@ public:
         if (lattice) {
             auto* db = managed_.db_;
             if (!db) return;
-            db->execute(
-                "UPDATE " + managed_.table_name_ + " SET " + name + " = " + name +
-                    " + ? WHERE id = ?",
-                {delta, managed_.id_});
+            auto* ldb = managed_.lattice_;
+            const bool capture_v2 = ldb && ldb->is_sync_v2_capture_enabled();
+            const bool own_txn = capture_v2 && !db->is_in_transaction();
+            if (own_txn) db->begin_transaction();
+            try {
+                db->execute(
+                    "UPDATE " + managed_.table_name_ + " SET " + name + " = " + name +
+                        " + ? WHERE id = ?",
+                    {delta, managed_.id_});
+                if (capture_v2) {
+                    auto rows = db->query(
+                        "SELECT " + name + " FROM " + managed_.table_name_ + " WHERE id = ? LIMIT 1",
+                        {managed_.id_});
+                    if (!rows.empty()) {
+                        auto it = rows[0].find(name);
+                        if (it != rows[0].end()) {
+                            ldb->capture_sync_v2_update_column(
+                                managed_.table_name_, managed_.id_, name, it->second);
+                        }
+                    }
+                }
+                if (own_txn) db->commit();
+            } catch (...) {
+                if (own_txn && db->is_in_transaction()) {
+                    try { db->rollback(); } catch (...) {}
+                }
+                throw;
+            }
             // New value unknown here — drop the cached key so the next
             // materialized read falls through live instead of going stale.
             managed_.source.values.erase(name);

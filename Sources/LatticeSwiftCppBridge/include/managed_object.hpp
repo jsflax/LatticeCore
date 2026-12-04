@@ -275,6 +275,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<swift_dynamic_object> : model_base {
         m.list_table_ = "_" + this->table_name_ + "_" + name;
         m.rtree_table_ = m.list_table_ + "_rtree";
         m.parent_global_id_ = this->global_id_;
+        m.scope_key_ = this->scope_key_.empty() ? std::string(kDefaultScopeKey) : this->scope_key_;
         return m;
     }
 

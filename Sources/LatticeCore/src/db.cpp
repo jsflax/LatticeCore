@@ -1,5 +1,6 @@
 #include "lattice/db.hpp"
 #include "lattice/log.hpp"
+#include <algorithm>
 #include <sqlite-vec.h>
 #include <sstream>
 #include <iostream>
@@ -386,6 +387,10 @@ void database::close() {
     // maintenance scope likewise settles its complete transaction on its
     // owning thread; logical close never strands that transaction halfway.
     closed_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(exclusive_mutex_);
+    }
+    exclusive_cv_.notify_all();
 }
 
 std::string database::main_file_path() {
@@ -515,6 +520,7 @@ int64_t database::changes() const {
 primary_key_t database::execute_statement(const char* sql,
         const std::vector<column_value_t>& params, const char** tail, bool returning_rowid,
         const char* prepare_error, const char* step_error) {
+    wait_for_foreign_exclusive_writer();
     primary_key_t rowid = 0;
     bool prepare_failed = false;
     std::string error;
@@ -1076,6 +1082,7 @@ database::maintenance_scope::~maintenance_scope() noexcept {
 void database::begin_transaction(bool exclusive) {
     if (closed_.load(std::memory_order_acquire) && !maintenance_scope::active_for(db_)) return;
     if (operation_cancelled()) throw db_error("database operation cancelled");
+    wait_for_foreign_exclusive_writer();
     // IMMEDIATE: acquires write lock, readers still allowed (WAL mode).
     // EXCLUSIVE: acquires write lock AND blocks all readers.
     // Use exclusive for migrations so stale connections can't read mid-migration.
@@ -1143,6 +1150,10 @@ void database::begin_transaction(bool exclusive) {
 bool database::try_begin_immediate(int /*timeout_ms*/) {
     if (closed_.load(std::memory_order_acquire)) return false;
     if (operation_cancelled()) return false;
+    {
+        const auto owner = exclusive_owner_.load(std::memory_order_acquire);
+        if (owner != std::thread::id{} && owner != std::this_thread::get_id()) return false;
+    }
     // Non-blocking: temporarily set busy timeout to 0, try BEGIN IMMEDIATE once,
     // then restore the original timeout. This never sleeps.
     configure_busy_timeout(0);
@@ -1162,6 +1173,98 @@ void database::rollback() {
 bool database::is_in_transaction() const {
     // sqlite3_get_autocommit returns 0 if a transaction is active, non-zero otherwise
     return sqlite3_get_autocommit(db_) == 0;
+}
+
+void database::wait_for_foreign_exclusive_writer() const {
+    const auto owner = exclusive_owner_.load(std::memory_order_acquire);
+    if (owner == std::thread::id{}) return;
+    const auto self = std::this_thread::get_id();
+    if (owner == self) return;
+    std::unique_lock<std::mutex> lock(exclusive_mutex_);
+    exclusive_cv_.wait(lock, [&] {
+        const auto cur = exclusive_owner_.load(std::memory_order_acquire);
+        return cur == std::thread::id{} || cur == self || closed_.load(std::memory_order_acquire);
+    });
+}
+
+void database::release_exclusive_writer() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(exclusive_mutex_);
+        exclusive_owner_.store(std::thread::id{}, std::memory_order_release);
+    }
+    exclusive_cv_.notify_all();
+}
+
+void database::begin_exclusive_writer_transaction(int max_wait_ms) {
+    if (closed_.load(std::memory_order_acquire)) throw db_error("database is closed");
+    const auto self = std::this_thread::get_id();
+    if (exclusive_owner_.load(std::memory_order_acquire) == self) {
+        throw db_error("exclusive writer transaction is not nestable");
+    }
+    const int budget_ms = max_wait_ms > 0
+        ? max_wait_ms
+        : std::max(busy_timeout_ms_ > 0 ? busy_timeout_ms_ : kDefaultBusyTimeoutMs, kDefaultBusyTimeoutMs);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+
+    for (;;) {
+        if (closed_.load(std::memory_order_acquire)) throw db_error("database is closed");
+        if (operation_cancelled()) throw db_error("database operation cancelled");
+
+        // Never take ownership while another caller's transaction is open:
+        // its remaining statements (and COMMIT/ROLLBACK) must be able to run.
+        if (sqlite3_get_autocommit(db_) != 0) {
+            {
+                std::unique_lock<std::mutex> lock(exclusive_mutex_);
+                exclusive_cv_.wait(lock, [&] {
+                    return exclusive_owner_.load(std::memory_order_acquire) == std::thread::id{} ||
+                           closed_.load(std::memory_order_acquire);
+                });
+                if (closed_.load(std::memory_order_acquire)) throw db_error("database is closed");
+                exclusive_owner_.store(self, std::memory_order_release);
+            }
+            if (sqlite3_get_autocommit(db_) != 0) {
+                auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now()).count();
+                if (remaining < 1) remaining = 1;
+                configure_busy_timeout(static_cast<int>(remaining));
+                const int rc = sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+                configure_busy_timeout(busy_timeout_ms_);
+                if (rc == SQLITE_OK) return;
+                const bool raced = (rc == SQLITE_ERROR && sqlite3_get_autocommit(db_) == 0);
+                const std::string error = sqlite3_errmsg(db_);
+                release_exclusive_writer();
+                if (!raced) {
+                    throw db_error("Failed to begin exclusive writer transaction: " + error);
+                }
+            } else {
+                release_exclusive_writer();
+            }
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw db_error("Timed out waiting for a foreign transaction on the shared connection");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void database::end_exclusive_writer_transaction(bool commit_txn) {
+    if (exclusive_owner_.load(std::memory_order_acquire) != std::this_thread::get_id()) {
+        throw db_error("exclusive writer transaction not owned by this thread");
+    }
+    if (commit_txn) {
+        // Release before COMMIT so inline observer callbacks delivered from the
+        // COMMIT statement tail may synchronously hand work to other threads.
+        release_exclusive_writer();
+        commit();
+        return;
+    }
+    try {
+        if (sqlite3_get_autocommit(db_) == 0) rollback();
+    } catch (...) {
+        release_exclusive_writer();
+        throw;
+    }
+    release_exclusive_writer();
 }
 
 // Transaction RAII guard

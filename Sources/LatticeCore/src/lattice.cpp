@@ -2274,6 +2274,15 @@ void managed_base::update_column_value(const column_value_t& val) {
         if (column_name == "scopeKey") {
             if (const auto* new_sk = std::get_if<std::string>(&val); new_sk && !new_sk->empty()) {
                 scope_key_ = *new_sk;
+                if (old_scope.has_value() && *old_scope != *new_sk) {
+                    auto gid_rows = db->query(
+                        "SELECT globalId FROM " + table_name + " WHERE id = ? LIMIT 1", {row_id});
+                    if (!gid_rows.empty()) {
+                        if (const auto* g = std::get_if<std::string>(&gid_rows[0].at("globalId"))) {
+                            lattice->migrate_owned_side_tables_scope(table_name, *g, *new_sk);
+                        }
+                    }
+                }
             }
         }
         lattice->capture_sync_v2_update_column(table_name, row_id, column_name, val, old_scope);
@@ -2344,6 +2353,9 @@ void model_base::persist_column_value_to_db(const std::string& name, const colum
         if (name == "scopeKey") {
             if (const auto* new_sk = std::get_if<std::string>(&value); new_sk && !new_sk->empty()) {
                 scope_key_ = *new_sk;
+                if (old_scope.has_value() && *old_scope != *new_sk && !global_id_.empty()) {
+                    lattice_->migrate_owned_side_tables_scope(table_name_, global_id_, *new_sk);
+                }
             }
         }
         lattice_->capture_sync_v2_update_column(table_name_, id_, name, value, old_scope);

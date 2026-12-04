@@ -14,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1461,6 +1462,19 @@ TEST(SyncV2Integration, LocalWriteCaptureBridgeEmitsAllTypedInstructions) {
         EXPECT_EQ(upd.columns[0].col_id, 0u);
         EXPECT_EQ(std::get<std::string>(upd.columns[0].value.storage), "scope:beta");
     }
+    // Live object retargets to the new scope (P1, asserted via expect_all_beta below)
+    // and owned side-table rows migrate locally.
+    EXPECT_EQ(scalar_int(ref->get()->db(),
+                         "SELECT COUNT(*) FROM _WireParent_WireChild_items WHERE scopeKey = 'scope:beta'"), 2);
+    EXPECT_EQ(scalar_int(ref->get()->db(),
+                         "SELECT COUNT(*) FROM _WireParent_WireChild_items WHERE scopeKey = 'scope:alpha'"), 0);
+    EXPECT_EQ(scalar_int(ref->get()->db(),
+                         "SELECT COUNT(*) FROM _WireParent_zones WHERE scopeKey = 'scope:alpha'"), 0);
+    auto expect_all_beta = [](const std::vector<lattice::wire_v2::msg_upload_tx>& ups) {
+        for (const auto& u : ups) {
+            EXPECT_EQ(u.scope_key, "scope:beta") << "post-move side-table write uploaded under stale scope";
+        }
+    };
 
     // 4. SetLink clear (typed) + VirtualLink assign/clear (via link_list, matching Swift VirtualLink!)
     sent_cursor = transport->sent_frames.size();
@@ -1468,6 +1482,7 @@ TEST(SyncV2Integration, LocalWriteCaptureBridgeEmitsAllTypedInstructions) {
     {
         const auto uploads = collect_upload_txs(*transport, sent_cursor);
         ASSERT_EQ(uploads.size(), 1u);
+        expect_all_beta(uploads);
         const auto local_instrs = server_schema.remap_to_local(uploads[0].instructions);
         ASSERT_EQ(local_instrs.size(), 1u);
         ASSERT_EQ(local_instrs[0].opcode(), lattice::wire_v2::instr_opcode::set_link);
@@ -1482,6 +1497,7 @@ TEST(SyncV2Integration, LocalWriteCaptureBridgeEmitsAllTypedInstructions) {
     {
         const auto uploads = collect_upload_txs(*transport, sent_cursor);
         ASSERT_EQ(uploads.size(), 2u);
+        expect_all_beta(uploads);
         const auto set_ins = server_schema.remap_to_local(uploads[0].instructions);
         ASSERT_EQ(set_ins[0].opcode(), lattice::wire_v2::instr_opcode::set_link);
         const auto& sl_set = std::get<lattice::wire_v2::instr_set_link>(set_ins[0].payload);
@@ -1504,6 +1520,7 @@ TEST(SyncV2Integration, LocalWriteCaptureBridgeEmitsAllTypedInstructions) {
     {
         const auto uploads = collect_upload_txs(*transport, sent_cursor);
         ASSERT_EQ(uploads.size(), 2u);
+        expect_all_beta(uploads);
         const auto mv_ins = server_schema.remap_to_local(uploads[0].instructions);
         ASSERT_EQ(mv_ins[0].opcode(), lattice::wire_v2::instr_opcode::link_list_move);
         const auto& mv = std::get<lattice::wire_v2::instr_link_list_move>(mv_ins[0].payload);
@@ -1524,6 +1541,7 @@ TEST(SyncV2Integration, LocalWriteCaptureBridgeEmitsAllTypedInstructions) {
     {
         const auto uploads = collect_upload_txs(*transport, sent_cursor);
         ASSERT_EQ(uploads.size(), 1u);
+        expect_all_beta(uploads);
         const auto ins = server_schema.remap_to_local(uploads[0].instructions);
         ASSERT_EQ(ins[0].opcode(), lattice::wire_v2::instr_opcode::union_upsert);
         const auto& uu = std::get<lattice::wire_v2::instr_union_upsert>(ins[0].payload);
@@ -1540,6 +1558,7 @@ TEST(SyncV2Integration, LocalWriteCaptureBridgeEmitsAllTypedInstructions) {
     {
         const auto uploads = collect_upload_txs(*transport, sent_cursor);
         ASSERT_EQ(uploads.size(), 2u);
+        expect_all_beta(uploads);
         const auto g0 = server_schema.remap_to_local(uploads[0].instructions);
         ASSERT_EQ(g0[0].opcode(), lattice::wire_v2::instr_opcode::geo_list_replace);
         EXPECT_EQ(std::get<lattice::wire_v2::instr_geo_list_replace>(g0[0].payload).boxes.size(), 1u);
@@ -1700,6 +1719,95 @@ TEST(SyncV2Integration, TransactionBatchingRollbackOfflineCoalescingAndZeroEcho)
     EXPECT_EQ(lattice::outbox_v2::count(owner_db.db()), 0)
         << "STREAM_TX, BOOTSTRAP_END, evict_scope, and _SyncControl.disabled==1 must never echo into outbox";
     EXPECT_TRUE(collect_upload_txs(*transport, sent_cursor).empty());
+}
+
+TEST(SyncV2Integration, ConcurrentUserTransactionNeverLeaksUncommittedUploadsOrDropsInboundFrames) {
+    TempDir tmp("sync_v2_mt_isolation");
+    lattice::configuration cfg(tmp.file("mt.db"));
+    cfg.local_history = lattice::local_history_config::bounded_header_ring(64);
+    lattice::lattice_db owner_db(cfg);
+    owner_db.ensure_vec0_table("IntSyncNote", "embedding", 4);
+
+    auto schema = make_int_note_schema();
+    auto transport_owner = std::make_unique<MockSyncV2Transport>();
+    auto* transport = transport_owner.get();
+    lattice::sync_v2_config sync_cfg;
+    sync_cfg.websocket_url = "wss://sync.example.test/v2";
+    sync_cfg.client_id = "mt-client";
+    sync_cfg.initial_scopes = {"scope:mt"};
+    lattice::synchronizer_v2 sync(owner_db, schema, sync_cfg, std::move(transport_owner));
+    std::string sync_err;
+    sync.set_on_error([&](const std::string& e) { sync_err = e; });
+    sync.connect();
+    transport->deliver_from_server(make_hello_ack(schema, lattice::pack_hlc(1735689600000ULL, 1)));
+    ASSERT_TRUE(sync.is_ready());
+    ASSERT_EQ(lattice::outbox_v2::count(owner_db.db()), 0);
+
+    const size_t sent_before = transport->sent_frames.size();
+    const l_uuid remote_gid = l_uuid::generate();
+
+    // Thread A (user writer): explicit transaction with an uncommitted captured write.
+    owner_db.db().begin_transaction();
+    owner_db.scoped("scope:mt").add(IntSyncNote{
+        "Uncommitted", "never-upload", pack_floats({1.0f, 0.0f, 0.0f, 0.0f}), {1.0, 2.0, 1.0, 2.0}
+    });
+    ASSERT_EQ(lattice::outbox_v2::count(owner_db.db(), "scope:mt"), 1);  // visible only inside A's txn
+
+    // (A) A direct upload attempt from another thread must NOT claim A's uncommitted row.
+    size_t direct_upload_sent = 999;
+    std::thread uploader([&] { direct_upload_sent = sync.upload_pending(); });
+    uploader.join();
+    EXPECT_EQ(direct_upload_sent, 0u);
+
+    // (B) Transport thread delivers ACK (-> upload_pending) and STREAM_TX while A's txn is open:
+    // it must wait for A (never write into / fail inside A's txn) and never drop the frame.
+    std::atomic<bool> transport_done{false};
+    std::thread transport_thread([&] {
+        lattice::wire_v2::frame ack_f;
+        ack_f.flags = lattice::wire_v2::kFlagIntern;
+        ack_f.message = lattice::wire_v2::msg_ack{0, "scope:other", 0, lattice::pack_hlc(1735689600050ULL, 1)};
+        transport->deliver_from_server(ack_f);
+
+        lattice::wire_v2::frame f;
+        f.flags = lattice::wire_v2::kFlagIntern;
+        f.message = lattice::wire_v2::msg_stream_tx{
+            "scope:mt", 1, lattice::pack_hlc(1735689600100ULL, 1), 777u,
+            {make_note_insert(schema, remote_gid, lattice::pack_hlc(1735689600100ULL, 1), 777u,
+                              "Remote", "streamed", {0.0f, 1.0f, 0.0f, 0.0f}, {3.0, 4.0, 3.0, 4.0})}};
+        transport->deliver_from_server(f);
+        transport_done.store(true);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    EXPECT_FALSE(transport_done.load()) << "inbound apply must wait for the foreign user transaction";
+    EXPECT_EQ(transport->sent_frames.size(), sent_before) << "no UPLOAD_TX may leave while A's txn is open";
+
+    // A rolls back: its outbox row vanishes; transport thread then proceeds.
+    owner_db.db().rollback();
+    transport_thread.join();
+
+    EXPECT_TRUE(sync_err.empty()) << sync_err;
+    EXPECT_TRUE(collect_upload_txs(*transport, sent_before).empty())
+        << "rolled-back local write must never be uploaded";
+    EXPECT_EQ(lattice::outbox_v2::count(owner_db.db()), 0);
+    EXPECT_EQ(owner_db.scoped("scope:mt").count<IntSyncNote>(), 1u);  // remote row applied, not dropped
+    EXPECT_EQ(scalar_int(owner_db.db(), "SELECT COUNT(*) FROM IntSyncNote WHERE title = 'Uncommitted'"), 0);
+    EXPECT_EQ(scalar_int(owner_db.db(), "SELECT COUNT(*) FROM IntSyncNote WHERE title = 'Remote'"), 1);
+    auto rec = sync.get_scope_record("scope:mt");
+    ASSERT_TRUE(rec.has_value());
+    EXPECT_EQ(rec->watermark_seq, 1u);
+
+    // A commits a new write: exactly one UPLOAD_TX is sent after commit.
+    const size_t sent_before_commit = transport->sent_frames.size();
+    owner_db.db().begin_transaction();
+    owner_db.scoped("scope:mt").add(IntSyncNote{
+        "Committed", "upload-me", pack_floats({0.0f, 0.0f, 1.0f, 0.0f}), {5.0, 6.0, 5.0, 6.0}
+    });
+    EXPECT_TRUE(collect_upload_txs(*transport, sent_before_commit).empty());
+    owner_db.db().commit();
+    const auto uploads = collect_upload_txs(*transport, sent_before_commit);
+    ASSERT_EQ(uploads.size(), 1u);
+    EXPECT_EQ(uploads[0].scope_key, "scope:mt");
 }
 
 TEST(SyncV2Integration, ReservedColIdZeroScopeKeyInBootstrapScopeEnterAndUpdateColumns) {

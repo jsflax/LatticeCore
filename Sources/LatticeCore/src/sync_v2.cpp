@@ -1677,6 +1677,43 @@ struct sync_v2_capture_bridge {
 // synchronizer_v2 State Machine
 // ============================================================================
 
+namespace {
+
+/// Sync v2 frame/outbox work on a connection shared with user writer threads:
+/// waits for any foreign transaction to finish, then owns an IMMEDIATE
+/// transaction while excluding other threads' write statements, so inbound
+/// apply never interleaves with (or is rolled back by) a user transaction, and
+/// outbox claims never observe uncommitted user rows. Nested use on the owning
+/// thread is a no-op. Lock order: exclusive txn BEFORE synchronizer_v2::mutex_.
+class sync_exclusive_txn {
+public:
+    explicit sync_exclusive_txn(database& db) : db_(db) {
+        if (db_.exclusive_writer_is_current_thread()) return;
+        db_.begin_exclusive_writer_transaction();
+        owns_ = true;
+    }
+    ~sync_exclusive_txn() {
+        if (owns_ && !done_) {
+            try { db_.end_exclusive_writer_transaction(false); } catch (...) {}
+        }
+    }
+    void commit() {
+        if (owns_ && !done_) {
+            done_ = true;
+            db_.end_exclusive_writer_transaction(true);
+        }
+        done_ = true;
+    }
+    sync_exclusive_txn(const sync_exclusive_txn&) = delete;
+    sync_exclusive_txn& operator=(const sync_exclusive_txn&) = delete;
+
+private:
+    database& db_;
+    bool owns_ = false;
+    bool done_ = false;
+};
+
+}  // namespace
 synchronizer_v2::synchronizer_v2(database& db,
                                  schema_intern_map schema,
                                  sync_v2_config config,
@@ -1893,14 +1930,29 @@ int64_t synchronizer_v2::enqueue_local_tx(const std::string& scope_key,
     if (is_ready()) {
         upload_pending();
     }
+    if (owner_db_ && db_.is_in_transaction() && !db_.exclusive_writer_is_current_thread()) {
+        // Enqueued inside an enclosing transaction: upload after it commits.
+        owner_db_->mark_sync_v2_outbox_dirty();
+    }
     return tx_id;
 }
 
 size_t synchronizer_v2::upload_pending() {
+    if (!is_ready() || !transport_) return 0;
+    // Never claim from a connection with an open transaction we do not own:
+    // its rows may be uncommitted and later rolled back. The post-commit
+    // nudge (seal -> flush_changes -> nudge_sync_v2_upload) uploads them.
+    if (db_.is_in_transaction() && !db_.exclusive_writer_is_current_thread()) {
+        if (owner_db_) owner_db_->mark_sync_v2_outbox_dirty();
+        return 0;
+    }
+    std::vector<outbox_v2_entry> batch;
+    sync_exclusive_txn claim_txn(db_);
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!is_ready() || !transport_) return 0;
+    batch = outbox_v2::claim_pending(db_);
+    claim_txn.commit();
 
-    const auto batch = outbox_v2::claim_pending(db_);
     size_t sent = 0;
     for (const auto& entry : batch) {
         wire_v2::msg_upload_tx msg;
@@ -2009,9 +2061,12 @@ void synchronizer_v2::send_subscribe_for_scopes(const std::vector<std::string>& 
 }
 
 void synchronizer_v2::on_transport_open() {
+    std::optional<sync_exclusive_txn> sx;
+    if (!db_.is_in_transaction() || db_.exclusive_writer_is_current_thread()) sx.emplace(db_);
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     active_bootstraps_.clear();
     outbox_v2::release_in_flight(db_);
+    if (sx) sx->commit();
     send_hello();
 }
 
@@ -2075,11 +2130,16 @@ void synchronizer_v2::on_transport_error(const std::string& err) {
 }
 
 void synchronizer_v2::on_transport_close(int /*code*/, const std::string& /*reason*/) {
+    std::optional<sync_exclusive_txn> sx;
+    if (!db_.is_closed() && (!db_.is_in_transaction() || db_.exclusive_writer_is_current_thread())) {
+        try { sx.emplace(db_); } catch (...) {}
+    }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     active_bootstraps_.clear();
     if (!db_.is_closed()) {
         outbox_v2::release_in_flight(db_);
     }
+    if (sx) sx->commit();
     if (state() != sync_v2_state::closing && state() != sync_v2_state::closed) {
         set_state(sync_v2_state::disconnected);
     }
@@ -2126,6 +2186,7 @@ void synchronizer_v2::handle_sub_ack(const wire_v2::msg_sub_ack& msg) {
     }
     for (const auto& entry : msg.scopes) {
         {
+            sync_exclusive_txn sx(db_);
             std::lock_guard<std::recursive_mutex> lock(mutex_);
             scope_record rec = read_scope_record(db_, entry.scope_key)
                 .value_or(scope_record{entry.scope_key, 0, scope_state::unsubscribed, 0.0, false});
@@ -2149,6 +2210,7 @@ void synchronizer_v2::handle_sub_ack(const wire_v2::msg_sub_ack& msg) {
                     break;
             }
             upsert_scope_record(db_, rec);
+            sx.commit();
         }
         if (cb) cb(entry.scope_key, entry.status, entry.watermark_seq, entry.error_message);
     }
@@ -2187,6 +2249,7 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
     uint64_t final_watermark = msg.watermark_seq;
     std::vector<std::pair<uint64_t, size_t>> replayed_streams;
     {
+        sync_exclusive_txn txn(db_);
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         auto it = active_bootstraps_.find(msg.scope_key);
         if (it == active_bootstraps_.end()) {
@@ -2359,7 +2422,6 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
         };
 
         lattice_db::sync_v2_capture_suppress_guard suppress_capture;
-        transaction txn(db_);
         sync_control_suppress_guard suppress(db_, owner_db_ != nullptr);
         if (owner_db_) {
             owner_db_->evict_scope(buf.scope_key);
@@ -2431,6 +2493,7 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
 void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
     size_t applied_count = 0;
     {
+        sync_exclusive_txn txn(db_);
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         clock_->observe_remote(msg.tx_hlc);
 
@@ -2446,7 +2509,6 @@ void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
         }
 
         lattice_db::sync_v2_capture_suppress_guard suppress_capture;
-        transaction txn(db_);
         int64_t audit_before = 0;
         const bool mark_remote_audit = (owner_db_ != nullptr) && db_.table_exists("AuditLog");
         if (mark_remote_audit) {
@@ -2487,10 +2549,10 @@ void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
 
 void synchronizer_v2::handle_ack(const wire_v2::msg_ack& msg) {
     {
+        sync_exclusive_txn txn(db_);
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         clock_->observe_remote(msg.server_hlc);
 
-        transaction txn(db_);
         // Immediately truncate outbox rows <= acked_tx_id for this scope (0 rows at rest on ACK!)
         outbox_v2::ack_through(db_, msg.scope_key, static_cast<int64_t>(msg.acked_tx_id));
 
@@ -2523,6 +2585,7 @@ void synchronizer_v2::handle_ack(const wire_v2::msg_ack& msg) {
 
 void synchronizer_v2::handle_nack(const wire_v2::msg_nack& msg) {
     {
+        sync_exclusive_txn txn(db_);
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         switch (msg.code) {
             case wire_v2::nack_code::transient:
@@ -2537,6 +2600,7 @@ void synchronizer_v2::handle_nack(const wire_v2::msg_nack& msg) {
                 outbox_v2::drop_tx(db_, msg.scope_key, static_cast<int64_t>(msg.tx_id));
                 break;
         }
+        txn.commit();
     }
 
     on_nack_fn cb;
@@ -2549,6 +2613,8 @@ void synchronizer_v2::handle_nack(const wire_v2::msg_nack& msg) {
 
 void synchronizer_v2::handle_scope_revoked(const wire_v2::msg_scope_revoked& msg) {
     {
+        lattice_db::sync_v2_capture_suppress_guard suppress_capture;
+        sync_exclusive_txn txn(db_);
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         desired_scopes_.erase(msg.scope_key);
         active_bootstraps_.erase(msg.scope_key);
@@ -2568,8 +2634,6 @@ void synchronizer_v2::handle_scope_revoked(const wire_v2::msg_scope_revoked& msg
             }
         }
 
-        lattice_db::sync_v2_capture_suppress_guard suppress_capture;
-        transaction txn(db_);
         if (owner_db_) {
             owner_db_->evict_scope(msg.scope_key);
         } else {
@@ -3438,6 +3502,55 @@ void lattice_db::capture_sync_v2_geo_list_replace(
 
     outbox_v2::enqueue(*db_, effective_scope, stamp.raw, {wire_v2::instruction{std::move(gl)}});
     mark_sync_v2_outbox_dirty();
+}
+
+void lattice_db::migrate_owned_side_tables_scope(const std::string& table,
+                                                 const std::string& global_id,
+                                                 const std::string& new_scope) {
+    if (table.empty() || global_id.empty() || new_scope.empty()) return;
+    if (!db_->table_exists("_lattice_meta")) return;
+    const auto meta_rows = db_->query(
+        "SELECT key, value FROM _lattice_meta WHERE key LIKE 'internal_table:%'");
+    for (const auto& row : meta_rows) {
+        const auto* key = std::get_if<std::string>(&row.at("key"));
+        const auto* val = std::get_if<std::string>(&row.at("value"));
+        if (!key || !val) continue;
+        const std::string side_table = key->substr(std::string("internal_table:").size());
+        if (side_table.empty() || !db_->table_exists(side_table)) continue;
+
+        // value = "<Parent>:<prop>;<Parent>:<prop>;..."
+        std::vector<std::string> owner_props;
+        size_t pos = 0;
+        while (pos < val->size()) {
+            const auto semi = val->find(';', pos);
+            const auto seg = (semi == std::string::npos) ? val->substr(pos) : val->substr(pos, semi - pos);
+            const auto colon = seg.find(':');
+            const std::string parent = (colon == std::string::npos) ? seg : seg.substr(0, colon);
+            if (parent == table) {
+                owner_props.push_back(colon == std::string::npos ? std::string{} : seg.substr(colon + 1));
+            }
+            pos = (semi == std::string::npos) ? val->size() : semi + 1;
+        }
+        if (owner_props.empty()) continue;
+
+        const auto cols = db_->get_table_info(side_table);
+        if (!cols.count("scopeKey")) continue;
+        const std::string q = quote_ident(side_table);
+        if (cols.count("lhs")) {
+            db_->execute("UPDATE " + q + " SET scopeKey = ? WHERE lhs = ? COLLATE NOCASE", {new_scope, global_id});
+        } else if (cols.count("parent_id")) {
+            db_->execute("UPDATE " + q + " SET scopeKey = ? WHERE parent_id = ?", {new_scope, global_id});
+        } else if (cols.count("globalId")) {
+            const auto parent_cols = db_->get_table_info(table);
+            for (const auto& prop : owner_props) {
+                if (prop.empty() || !parent_cols.count(prop)) continue;
+                db_->execute(
+                    "UPDATE " + q + " SET scopeKey = ? WHERE globalId IN (SELECT " + quote_ident(prop) +
+                    " FROM " + quote_ident(table) + " WHERE globalId = ?)",
+                    {new_scope, global_id});
+            }
+        }
+    }
 }
 
 void lattice_db::capture_sync_v2_link_cascade_for_deleted_rhs(

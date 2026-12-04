@@ -7,8 +7,11 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <chrono>
+#include <mutex>
+#include <thread>
 
 namespace lattice {
 class lattice_db;
@@ -222,6 +225,18 @@ public:
     void rollback();
     bool is_in_transaction() const;
 
+    /// Shared-connection writer isolation (Sync v2 inbound apply / outbox claim).
+    /// Waits until no transaction is open on this connection, then BEGINs an
+    /// IMMEDIATE transaction while excluding every OTHER thread's write
+    /// statements (execute/insert/update/remove/begin) on this connection until
+    /// end_exclusive_writer_transaction(). Reads are not blocked. Not nestable.
+    /// Zero cost for all other callers (one atomic load per write statement).
+    void begin_exclusive_writer_transaction(int max_wait_ms = 0);
+    void end_exclusive_writer_transaction(bool commit);
+    bool exclusive_writer_is_current_thread() const noexcept {
+        return exclusive_owner_.load(std::memory_order_acquire) == std::this_thread::get_id();
+    }
+
     // Execute SQL with optional params (for INSERT/UPDATE/DELETE without return)
     void execute(const std::string& sql,
                  const std::vector<column_value_t>& params = {});
@@ -334,6 +349,12 @@ private:
     std::function<void()> on_txn_settled_;
     std::function<void()> on_txn_rolled_back_;
     std::function<void()> on_txn_sealed_;
+    // Exclusive writer owner (Sync v2) — see begin_exclusive_writer_transaction.
+    mutable std::mutex exclusive_mutex_;
+    mutable std::condition_variable exclusive_cv_;
+    std::atomic<std::thread::id> exclusive_owner_{};
+    void wait_for_foreign_exclusive_writer() const;
+    void release_exclusive_writer() noexcept;
     column_value_t extract_column(sqlite3_stmt* stmt, int index);
     void seal_if_settled_locked() noexcept;
     void drain_if_settled();

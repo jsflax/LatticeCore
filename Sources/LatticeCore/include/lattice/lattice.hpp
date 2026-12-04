@@ -7642,6 +7642,14 @@ public:
         const std::vector<std::string>& deleted_rhs_gids,
         bool is_virtual,
         const std::string& deleted_table);
+
+    /// After a local `scopeKey` move of `table`/`global_id`, move the object's
+    /// owned side-table rows (outgoing link / virtual-link rows, geo-list rows,
+    /// and owned union rows) to `new_scope` so they stay co-scoped with their
+    /// owner (mirrors the server's migrateOwnedSideTablesScope). Local only.
+    void migrate_owned_side_tables_scope(const std::string& table,
+                                         const std::string& global_id,
+                                         const std::string& new_scope);
 private:
     mutable std::mutex sync_v2_bridge_mutex_;
     std::shared_ptr<sync_v2_capture_bridge> sync_v2_bridge_;

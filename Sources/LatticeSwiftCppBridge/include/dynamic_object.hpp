@@ -219,6 +219,14 @@ struct SWIFT_CONFORMS_TO_PROTOCOL(Lattice.CxxObject) dynamic_object {
             managed<T> field = managed_.get_managed_field<T>(name);
             field = value;  // DB write first — a throw must not poison the cache
             update_row_cache_value(name, value);
+            if constexpr (std::is_same_v<T, std::string>) {
+                // A scopeKey move must retarget this live object's subsequent
+                // link / list / geo-list / union writes (and their Sync v2
+                // outbox scope) to the new scope.
+                if (name == "scopeKey" && !value.empty()) {
+                    managed_.scope_key_ = value;
+                }
+            }
         } else {
             unmanaged_.set(name, value);
         }

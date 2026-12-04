@@ -172,6 +172,48 @@ struct schema_registrar {
     }
 };
 
+// ============================================================================
+// Epoch 10 Scoped Storage & Ordering Helpers (implemented in schema.cpp)
+// ============================================================================
+
+/// Compute the deterministic RFC 4122 UUIDv5 for an `@Unique(..., allowsUpsert: true)`
+/// insert.
+/// - When `scope_key` is empty or `"default"`, `scopeKey` is omitted from the
+///   seed for legacy compatibility.
+/// - When `scope_key != "default"`, the seed is over `(scopeKey, tableName, uniqueTuple)`.
+/// Column entries in `unique_tuple` are canonicalized (filtering out `"scopeKey"`,
+/// sorted by column name, type-tagged and length-prefixed).
+std::string deterministic_upsert_global_id(
+    const std::string& scope_key,
+    const std::string& table_name,
+    const std::vector<std::pair<std::string, column_value_t>>& unique_tuple);
+
+/// Normalize an upsert conflict-column list for Epoch 10 scoped UNIQUE indexes
+/// (`UNIQUE(scopeKey, <cols...>)`). Leaves empty lists and single-column
+/// `globalId` / `id` conflict targets unchanged; otherwise prepends `"scopeKey"`
+/// if not already present.
+std::vector<std::string> normalize_scoped_conflict_columns(
+    const std::vector<std::string>& conflict_columns);
+
+/// Format a 1-based row rank into an ASCII `COLLATE "C"` lexicographic
+/// fractional-index key matching the SQL backfill expression
+/// `'a' || printf('%010d', rn)` (e.g. `1 -> "a0000000001"`).
+std::string format_backfill_ord(int64_t rank);
+
+/// Return an ASCII `COLLATE "C"` fractional-index key strictly greater than
+/// `current_max_ord` (or `"a0000000001"` if `current_max_ord` is empty).
+std::string next_ord_key(const std::string& current_max_ord);
+
+/// Escape a string value as a single-quoted SQLite string literal.
+std::string sql_escape_string_literal(std::string_view value);
+
+/// Build a SQLite `scopeKey = '<escaped>'` predicate (optionally table-qualified).
+std::string sql_scope_predicate(std::string_view scope_key,
+                                std::string_view table_qualifier = "");
+
+/// Combine two SQL WHERE predicates safely with parentheses.
+std::string combine_sql_predicates(const std::string& lhs, const std::string& rhs);
+
 } // namespace lattice
 
 // ============================================================================

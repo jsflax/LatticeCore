@@ -634,15 +634,17 @@ void database::create_table(const table_schema& schema) {
 
     bool first = true;
     if (!schema.is_link_table) {
-        // Regular tables get id and globalId
+        // Regular tables get id, globalId, and scopeKey
         sql << "id INTEGER PRIMARY KEY AUTOINCREMENT, ";
-        sql << "globalId TEXT UNIQUE NOT NULL";
+        sql << "globalId TEXT UNIQUE NOT NULL, ";
+        sql << "scopeKey TEXT NOT NULL DEFAULT 'default'";
         first = false;
     }
 
     for (const auto& col : schema.columns) {
-        // Skip id and globalId - they're already added above for non-link tables
-        if (!schema.is_link_table && (col.name == "id" || col.name == "globalId")) {
+        // Skip id, globalId, and scopeKey - they're already added above for non-link tables
+        if (!schema.is_link_table &&
+            (col.name == "id" || col.name == "globalId" || col.name == "scopeKey")) {
             continue;
         }
         if (!first) sql << ", ";

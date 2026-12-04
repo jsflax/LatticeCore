@@ -628,7 +628,7 @@ public:
                 }
                 resolved.push_back(col);
             }
-            return resolved;
+            return normalize_scoped_conflict_columns(resolved);
         }
         return {};
     }

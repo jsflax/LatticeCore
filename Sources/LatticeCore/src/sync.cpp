@@ -2016,7 +2016,7 @@ std::optional<audit_log_entry> synchronizer_base::build_insert_entry_from_curren
         const auto name_it=col.find("name"),type_it=col.find("type");
         if(name_it==col.end() || !std::holds_alternative<std::string>(name_it->second)) continue;
         const auto name=std::get<std::string>(name_it->second);
-        if(name=="id") {has_id=true;continue;} if(name=="globalId") continue;
+        if(name=="id") {has_id=true;continue;} if(name=="globalId" || name=="scopeKey") continue;
         const bool blob=type_it!=col.end() && std::holds_alternative<std::string>(type_it->second) &&
             std::get<std::string>(type_it->second)=="BLOB";
         col_names.push_back(name);
@@ -4688,11 +4688,11 @@ static void enforce_immutable_entry(lattice_db& db, const audit_log_entry& entry
     // No skew dropping or absent-field defaults: an immutable record is a
     // complete snapshot whose meaning cannot change after first acceptance.
     for (const auto& [name, type] : schema) {
-        if (name == "id" || name == "globalId") continue;
+        if (name == "id" || name == "globalId" || name == "scopeKey") continue;
         if (!names.count(name) || !entry.changed_fields.count(name)) fail("missing field " + name);
     }
     for (const auto& name : names) {
-        if (name == "id" || name == "globalId" || !schema.count(name) || !entry.changed_fields.count(name)) {
+        if (name == "id" || name == "globalId" || name == "scopeKey" || !schema.count(name) || !entry.changed_fields.count(name)) {
             fail("unknown, reserved, or absent field " + name);
         }
     }

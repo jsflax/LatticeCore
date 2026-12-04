@@ -231,7 +231,7 @@ std::vector<size_t> link_list::find_indices(const std::string& sql_predicate,
     // element or walking off the end of the cache.
     std::string sql = R"(
         WITH ordered_links AS (
-            SELECT t.*, (ROW_NUMBER() OVER (ORDER BY l.rowid)) - 1 AS __pos
+            SELECT t.*, (ROW_NUMBER() OVER (ORDER BY l.ord ASC, l.rhs ASC)) - 1 AS __pos
             FROM )" + link_table + R"( l
             INNER JOIN )" + target_table + R"( t ON t.globalId = l.rhs
             WHERE l.lhs = ? COLLATE NOCASE

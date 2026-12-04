@@ -177,9 +177,9 @@ struct filtered_window_fixture {
             lattice::database raw(source_path.str());
             raw.begin_transaction();
             try {
-                // Epoch9 guards/fingerprints did not exist in the predecessor.
+                // Storage epoch writer guards/fingerprints did not exist in the predecessor.
                 const auto guards = raw.query("SELECT name FROM sqlite_schema WHERE type='trigger' "
-                    "AND name GLOB '_lattice_writer_v9_*'");
+                    "AND name GLOB '_lattice_writer_v[0-9]*_*'");
                 for (const auto& guard : guards)
                     raw.execute("DROP TRIGGER " + lattice::detail::sync_storage_quote(
                         std::get<std::string>(guard.at("name"))));

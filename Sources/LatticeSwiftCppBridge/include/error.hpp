@@ -8,6 +8,7 @@
 namespace lattice {
 
 struct cxx_error {
+    cxx_error() = default;
     cxx_error(const std::exception& e)
     : name(typeid(e).name())
     , msg(e.what())

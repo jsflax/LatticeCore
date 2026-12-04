@@ -243,6 +243,7 @@ add_executable(LatticeCoreTests
     Tests/LatticeCoreTests/AuditReadFenceTests.cpp
     Tests/LatticeCoreTests/SyncPerfBench.cpp
     Tests/LatticeCoreTests/CAPISurfaceTests.cpp
+    Tests/LatticeCoreTests/scoped_storage_tests.cpp
     Tests/LatticeCAPIHeaderCheck/capi_header_compiles.c
 )
 target_link_libraries(LatticeCoreTests PRIVATE LatticeCore LatticeSwiftCppBridge gtest_main)
@@ -293,6 +294,11 @@ if(UNIX)
     target_compile_definitions(LatticeCacheExitProbe PRIVATE SQLITE_CORE)
     target_link_libraries(LatticeCacheExitProbe PRIVATE LatticeSwiftCppBridge)
 endif()
+
+# Focused Epoch 10 scoped storage, migration, header ring, and eviction tests.
+add_executable(LatticeScopedStorageTests Tests/LatticeCoreTests/scoped_storage_tests.cpp)
+target_link_libraries(LatticeScopedStorageTests PRIVATE LatticeCore LatticeSwiftCppBridge gtest_main)
+target_include_directories(LatticeScopedStorageTests PRIVATE Tests/LatticeCoreTests)
 
 # Focused actual-Core statement-lifetime regressions; no global TestHelpers log.
 add_executable(LatticeQueryStatementLifetimeTests Tests/LatticeCoreTests/DatabaseQueryStatementLifetimeTests.cpp

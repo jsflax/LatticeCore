@@ -5,9 +5,11 @@
 
 namespace lattice::detail {
 
-// Epoch 9 joins the released six-column outbox and the asset-reader ten-column
-// outbox. Receipt identity and legacy disposition never alter the wire payload.
-inline constexpr int sync_storage_writer_epoch = 9;
+// Epoch 10 builds on Epoch 9's canonical outbox/capability guard foundation,
+// adding scoped storage (`scopeKey`), scoped `@Unique(scopeKey, ...)`,
+// ordered `LinkList.ord`, Sync v2 metadata tables (`_lattice_scopes`,
+// `_lattice_hlc_meta`, `_lattice_sync_outbox_v2`), and `LocalHistoryMode`.
+inline constexpr int sync_storage_writer_epoch = 10;
 inline constexpr size_t sync_storage_retained_bytes = sync_max_encoded_row_bytes;
 inline constexpr size_t sync_storage_retained_rows = 4096;
 inline constexpr size_t sync_storage_envelope = sizeof("{\"kind\":\"auditLog\",\"auditLog\":[") - 1 + 2;
@@ -45,11 +47,16 @@ inline std::string sync_storage_quote(const std::string& value) {
     return result + '"';
 }
 
+inline std::string sync_storage_guard_name(const std::string& table, const std::string& operation) {
+    return "_lattice_writer_v" + std::to_string(sync_storage_writer_epoch) + "_" + table + "_" + operation;
+}
+
 inline std::string sync_storage_guard_sql(const std::string& table, const std::string& operation) {
-    return "CREATE TRIGGER " + sync_storage_quote("_lattice_writer_v9_" + table + "_" + operation) +
+    return "CREATE TRIGGER " + sync_storage_quote(sync_storage_guard_name(table, operation)) +
         " BEFORE " + operation + " ON " + sync_storage_quote(table) +
-        " BEGIN SELECT CASE WHEN lattice_storage_writer_epoch() != 9 "
-        "THEN RAISE(ABORT,'Lattice writer storage epoch mismatch') END; END";
+        " BEGIN SELECT CASE WHEN lattice_storage_writer_epoch() != " +
+        std::to_string(sync_storage_writer_epoch) +
+        " THEN RAISE(ABORT,'Lattice writer storage epoch mismatch') END; END";
 }
 
 inline void register_sync_storage_writer(database& db) {
@@ -61,9 +68,26 @@ inline void register_sync_storage_writer(database& db) {
         throw db_error("Cannot register Lattice storage writer capability");
 }
 
+// Drop strictly older epoch guards (currently Epoch 9: `_lattice_writer_v9_*`)
+// inside a write transaction so an Epoch 10 upgrade can perform migration DML
+// before installing `_lattice_writer_v10_*` guards. Never drops guards from
+// future epochs (> sync_storage_writer_epoch).
+inline void drop_predecessor_sync_storage_guards(database& db) {
+    if (!db.is_in_transaction()) throw db_error("Dropping predecessor storage guards requires a write transaction");
+    const auto old_guards = db.query(
+        "SELECT name FROM main.sqlite_schema WHERE type='trigger' AND name GLOB '_lattice_writer_v9_*'");
+    for (const auto& row : old_guards) {
+        if (const auto* name = std::get_if<std::string>(&row.at("name"))) {
+            db.execute("DROP TRIGGER IF EXISTS main." + sync_storage_quote(*name));
+        }
+    }
+}
+
 inline void ensure_sync_storage_guard(database& db, const std::string& table) {
     for (const std::string operation : {"INSERT", "UPDATE", "DELETE"}) {
-        const auto name = "_lattice_writer_v9_" + table + "_" + operation;
+        // Retire any Epoch 9 predecessor trigger on this table first.
+        db.execute("DROP TRIGGER IF EXISTS main." + sync_storage_quote("_lattice_writer_v9_" + table + "_" + operation));
+        const auto name = sync_storage_guard_name(table, operation);
         const auto expected = sync_storage_guard_sql(table, operation);
         const auto rows = db.query("SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?", {name});
         if (rows.empty()) db.execute(expected);
@@ -75,6 +99,8 @@ inline void ensure_sync_storage_guard(database& db, const std::string& table) {
 
 inline void ensure_sync_storage_guards(database& db) {
     if (!db.is_in_transaction()) throw db_error("Storage guard installation requires a write transaction");
+    // Retire all Epoch 9 guards first (including any on tables that were since renamed/dropped).
+    drop_predecessor_sync_storage_guards(db);
     // The guard covers NoHistory tables too. An old connection already open at
     // cutover lacks this capability function, so its subsequent DML aborts even
     // when it disables audit generation. Older opens also fail on _SyncControl
@@ -93,7 +119,7 @@ inline bool only_sync_storage_guards(database& db, const std::string& table) {
         for (const std::string operation : {"INSERT", "UPDATE", "DELETE"})
             exact |= std::holds_alternative<std::string>(row.at("name")) &&
                 std::holds_alternative<std::string>(row.at("sql")) &&
-                std::get<std::string>(row.at("name")) == "_lattice_writer_v9_" + table + "_" + operation &&
+                std::get<std::string>(row.at("name")) == sync_storage_guard_name(table, operation) &&
                 std::get<std::string>(row.at("sql")) == sync_storage_guard_sql(table, operation);
         if (!exact) return false;
     }

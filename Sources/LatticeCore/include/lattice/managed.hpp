@@ -96,6 +96,7 @@ struct managed_base {
     std::string table_name;
     std::string column_name;
     primary_key_t row_id = 0;
+    std::string scope_key_ = kDefaultScopeKey;
     bool is_vector_column = false;  // True if this column is a vector for similarity search
 
     bool is_bound() const { return db != nullptr && row_id != 0; }
@@ -187,6 +188,7 @@ public:
     primary_key_t id() const { return id_; }
     const global_id_t& global_id() const { return global_id_; }
     const std::string& table_name() const { return table_name_; }
+    const std::string& scope_key() const { return scope_key_; }
 
     // Type-erased property access (for Swift C++ interop)
     virtual column_value_t get_value(const std::string& name) const {
@@ -268,6 +270,7 @@ protected:
     std::string table_name_;
     primary_key_t id_ = 0;
     global_id_t global_id_;
+    std::string scope_key_ = kDefaultScopeKey;
 
     std::vector<std::string> property_names_;
     std::unordered_map<std::string, column_type> property_types_;
@@ -281,6 +284,7 @@ inline void managed_base::bind_to_parent(model_base* parent, const char* prop_na
     table_name = parent->table_name_;
     column_name = prop_name;
     row_id = parent->id_;
+    scope_key_ = parent->scope_key_.empty() ? std::string(kDefaultScopeKey) : parent->scope_key_;
 }
 
 // ============================================================================
@@ -873,6 +877,7 @@ struct CONFORMS_TO_MANAGED managed<std::vector<geo_bounds>> : managed_base {
         table_name = parent->table_name_;
         column_name = p.name;
         row_id = parent->id_;
+        scope_key_ = parent->scope_key_.empty() ? std::string(kDefaultScopeKey) : parent->scope_key_;
         list_table_ = "_" + parent->table_name_ + "_" + p.name;
         rtree_table_ = list_table_ + "_rtree";
         parent_global_id_ = parent->global_id_;
@@ -1131,6 +1136,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<std::vector<geo_bounds*>> : managed_
         table_name = parent->table_name_;
         column_name = p.name;
         row_id = parent->id_;
+        scope_key_ = parent->scope_key_.empty() ? std::string(kDefaultScopeKey) : parent->scope_key_;
         list_table_ = "_" + parent->table_name_ + "_" + p.name;
         rtree_table_ = list_table_ + "_rtree";
         parent_global_id_ = parent->global_id_;
@@ -1554,6 +1560,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<T*, std::enable_if_t<is_model<T>::va
         table_name = parent->table_name_;
         column_name = p.name;
         row_id = parent->id_;
+        scope_key_ = parent->scope_key_.empty() ? std::string(kDefaultScopeKey) : parent->scope_key_;
         parent_global_id_ = parent->global_id_;
         // Compute link table name: _ParentTable_ChildTable_propName
         link_table_ = "_" + parent->table_name_ + "_" +
@@ -1568,6 +1575,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<T*, std::enable_if_t<is_model<T>::va
         table_name = parent->table_name_;
         column_name = prop_name;
         row_id = parent->id_;
+        scope_key_ = parent->scope_key_.empty() ? std::string(kDefaultScopeKey) : parent->scope_key_;
         parent_global_id_ = parent->global_id_;
         // Compute link table from static schema
         link_table_ = "_" + parent->table_name_ + "_" + managed<T>::schema().table_name + "_" + prop_name;
@@ -1671,6 +1679,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<std::vector<T*>, std::enable_if_t<is
         table_name = parent->table_name_;
         column_name = p.name;
         row_id = parent->id_;
+        scope_key_ = parent->scope_key_.empty() ? std::string(kDefaultScopeKey) : parent->scope_key_;
         parent_global_id_ = parent->global_id_;
         if (p.kind == property_kind::virtual_list || p.kind == property_kind::virtual_link) {
             is_virtual_ = true;
@@ -1693,6 +1702,7 @@ struct CONFORMS_TO_OPTIONAL_MANAGED managed<std::vector<T*>, std::enable_if_t<is
         table_name = parent->table_name_;
         column_name = prop_name;
         row_id = parent->id_;
+        scope_key_ = parent->scope_key_.empty() ? std::string(kDefaultScopeKey) : parent->scope_key_;
         parent_global_id_ = parent->global_id_;
         // Compute link table from static schema
         link_table_ = "_" + parent->table_name_ + "_" + managed<T>::schema().table_name + "_" + prop_name;

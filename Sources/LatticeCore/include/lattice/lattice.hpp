@@ -47,8 +47,19 @@ namespace lattice {
 template<typename T> class query;
 template<typename T> class results;
 class lattice_db;
+class scoped_lattice_view;
 class synchronizer_base;
 class synchronizer;
+
+/// Summary of local rows evicted by `lattice_db::evict_scope`.
+struct evict_scope_result {
+    int64_t model_rows_deleted = 0;
+    int64_t link_rows_deleted = 0;
+    int64_t union_rows_deleted = 0;
+    int64_t geo_list_rows_deleted = 0;
+    int64_t vec_rows_deleted = 0;
+    int64_t hlc_rows_deleted = 0;
+};
 
 // Type trait to detect if T has a 'source' member (for swift_dynamic_object)
 template<typename T, typename = void>
@@ -296,7 +307,8 @@ using observation_token = notification_token;
 template<typename T>
 class query {
 public:
-    explicit query(lattice_db& db) : db_(db) {}
+    explicit query(lattice_db& db, std::optional<std::string> scope_key = std::nullopt)
+        : db_(db), scope_key_(std::move(scope_key)) {}
 
     query& where(const std::string& predicate) {
         where_clause_ = predicate;
@@ -341,6 +353,7 @@ public:
 
 private:
     lattice_db& db_;
+    std::optional<std::string> scope_key_;
     std::string where_clause_;
     std::string order_clause_;
     size_t limit_ = 0;
@@ -397,8 +410,10 @@ public:
     /// Construct with query state (for chained queries)
     results(lattice_db* db, std::string table_name,
             std::string where_clause = "", std::string order_clause = "",
-            size_t limit = 0, size_t offset = 0)
+            size_t limit = 0, size_t offset = 0,
+            std::optional<std::string> scope_key = std::nullopt)
         : db_(db), table_name_(std::move(table_name)),
+          scope_key_(std::move(scope_key)),
           where_clause_(std::move(where_clause)), order_clause_(std::move(order_clause)),
           limit_(limit), offset_(offset) {
         execute_query();
@@ -433,26 +448,25 @@ public:
     /// Filter results with SQL WHERE predicate
     /// Usage: auto adults = results.where("age > 18");
     results<T> where(const std::string& predicate) const {
-        std::string new_where = where_clause_.empty() ? predicate
-            : "(" + where_clause_ + ") AND (" + predicate + ")";
-        return results<T>(db_, table_name_, new_where, order_clause_, limit_, offset_);
+        std::string new_where = combine_sql_predicates(where_clause_, predicate);
+        return results<T>(db_, table_name_, new_where, order_clause_, limit_, offset_, scope_key_);
     }
 
     /// Sort results by column
     /// Usage: auto sorted = results.sort("name", true);
     results<T> sort(const std::string& column, bool ascending = true) const {
         std::string new_order = column + (ascending ? " ASC" : " DESC");
-        return results<T>(db_, table_name_, where_clause_, new_order, limit_, offset_);
+        return results<T>(db_, table_name_, where_clause_, new_order, limit_, offset_, scope_key_);
     }
 
     /// Limit number of results
     results<T> limit(size_t count) const {
-        return results<T>(db_, table_name_, where_clause_, order_clause_, count, offset_);
+        return results<T>(db_, table_name_, where_clause_, order_clause_, count, offset_, scope_key_);
     }
 
     /// Skip first N results
     results<T> offset(size_t count) const {
-        return results<T>(db_, table_name_, where_clause_, order_clause_, limit_, count);
+        return results<T>(db_, table_name_, where_clause_, order_clause_, limit_, count, scope_key_);
     }
 
     // ========================================================================
@@ -480,10 +494,16 @@ private:
 
     // Query state for chaining
     std::string table_name_;
+    std::optional<std::string> scope_key_;
     std::string where_clause_;
     std::string order_clause_;
     size_t limit_ = 0;
     size_t offset_ = 0;
+
+    std::string effective_where_clause() const {
+        if (!scope_key_) return where_clause_;
+        return combine_sql_predicates(sql_scope_predicate(*scope_key_), where_clause_);
+    }
 
     /// Execute the query and populate items_
     void execute_query();
@@ -592,6 +612,13 @@ struct configuration {
     /// delivered — see prune_audit_log(). Cursor-safe: ids are never
     /// renumbered, and N processes on one file share one prune per window.
     int64_t audit_retention_seconds = 0;
+
+    /// Controls local AuditLog trigger generation and retention (Epoch 10).
+    /// Defaults to `full_audit_log()` for backward compatibility with Sync v1;
+    /// Sync v2 native stores use `bounded_header_ring(8192)` (~640 KB ceiling,
+    /// preserving `handle_cross_process_notification()`) and single-context
+    /// Wasm stores use `none()`.
+    local_history_config local_history = local_history_config::full_audit_log();
 
     /// This database's OWN sync connections register their replication slot
     /// as an OBSERVER: a read-only dial whose upload floor never advances.
@@ -1151,11 +1178,12 @@ public:
     template<typename T>
     managed<std::decay_t<T>> add(T&& obj, const model_schema& schema,
                                   const std::vector<std::string>& conflict_columns = {},
-                                  const std::string& preserved_global_id = "") {
+                                  const std::string& preserved_global_id = "",
+                                  const std::string& scope_key = kDefaultScopeKey) {
         using U = std::decay_t<T>;
         managed<U> m(std::forward<T>(obj));
         store_write_gate_hold gate(*this);  // §4.1: writes vs. captures never overlap
-        bind_managed(m, schema, conflict_columns, preserved_global_id);
+        bind_managed(m, schema, conflict_columns, preserved_global_id, scope_key);
         return m;
     }
     
@@ -1173,12 +1201,16 @@ public:
     /// conflict_columns: if non-empty, uses ON CONFLICT DO UPDATE for upsert
     template<typename T>
     std::vector<managed<std::decay_t<T>>> add_bulk_with_schema(std::vector<T>&& objects, const model_schema& schema,
-                                                               const std::vector<std::string>& conflict_columns = {}) {
+                                                               const std::vector<std::string>& conflict_columns = {},
+                                                               const std::string& scope_key = kDefaultScopeKey) {
         using U = std::decay_t<T>;
 
         if (objects.empty()) {
             return {};
         }
+
+        const std::string effective_scope = scope_key.empty() ? std::string(kDefaultScopeKey) : scope_key;
+        const auto effective_conflict_columns = resolve_conflict_columns_for_table_(schema.table_name, conflict_columns);
 
         // §4.1 per-store write gate: the whole bulk transaction (including
         // the DDL probes below) is one writer scope vs. sibling captures.
@@ -1213,11 +1245,11 @@ public:
             }
         }
 
-        // Build the SQL: INSERT INTO table (globalId, col1, col2, ...) VALUES (?, ?, ?, ...)
+        // Build the SQL: INSERT INTO table (globalId, scopeKey, col1, col2, ...) VALUES (?, ?, ?, ...)
         std::ostringstream sql;
-        sql << "INSERT INTO " << schema.table_name << " (globalId";
+        sql << "INSERT INTO " << schema.table_name << " (globalId, scopeKey";
         for (const auto& prop : schema.properties) {
-            if (prop.kind == property_kind::primitive) {
+            if (prop.kind == property_kind::primitive && prop.name != "scopeKey") {
                 if (prop.is_geo_bounds) {
                     // geo_bounds expands to 4 columns (matches CREATE TABLE pattern)
                     sql << ", " << prop.name << "_minLat";
@@ -1229,10 +1261,10 @@ public:
                 }
             }
         }
-        sql << ") VALUES (?";
-        size_t param_count = 1;
+        sql << ") VALUES (?, ?";
+        size_t param_count = 2;
         for (const auto& prop : schema.properties) {
-            if (prop.kind == property_kind::primitive) {
+            if (prop.kind == property_kind::primitive && prop.name != "scopeKey") {
                 if (prop.is_geo_bounds) {
                     // geo_bounds needs 4 placeholders
                     sql << ", ?, ?, ?, ?";
@@ -1246,10 +1278,10 @@ public:
         sql << ")";
 
         // Add ON CONFLICT clause for upsert if conflict_columns provided
-        if (!conflict_columns.empty()) {
+        if (!effective_conflict_columns.empty()) {
             sql << " ON CONFLICT (";
             bool first = true;
-            for (const auto& col : conflict_columns) {
+            for (const auto& col : effective_conflict_columns) {
                 if (!first) sql << ", ";
                 sql << col;
                 first = false;
@@ -1258,10 +1290,10 @@ public:
             std::ostringstream set_clause;
             first = true;
             for (const auto& prop : schema.properties) {
-                if (prop.kind != property_kind::primitive) continue;
+                if (prop.kind != property_kind::primitive || prop.name == "scopeKey") continue;
                 // Skip conflict columns and globalId
                 bool is_conflict = false;
-                for (const auto& cc : conflict_columns) {
+                for (const auto& cc : effective_conflict_columns) {
                     if (cc == prop.name) { is_conflict = true; break; }
                 }
                 if (is_conflict) continue;
@@ -1291,7 +1323,7 @@ public:
         // a live @Model instance may be backing. Signal flush_changes (which runs on this
         // thread at commit) to populate changed_fields so those live instances refresh.
         // Harmless for rows that insert fresh: they have no registered observer yet.
-        if (!conflict_columns.empty()) {
+        if (!effective_conflict_columns.empty()) {
             tls_notify_local_object_observers_ = true;
         }
 
@@ -1307,17 +1339,20 @@ public:
             for (auto&& obj : objects) {
                 managed<U> m(std::forward<T>(obj));
 
-                // Generate globalId
-                auto gid = generate_global_id();
+                // Collect primitive values before globalId synthesis so deterministic
+                // upsert UUIDv5 seeds can inspect the unique tuple.
+                auto values = m.collect_values();
+                std::string gid = compute_insert_global_id_(
+                    effective_scope, schema.table_name, effective_conflict_columns, values, "");
 
                 // Bind parameters
                 int idx = 1;
                 sqlite3_bind_text(stmt, idx++, gid.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, idx++, effective_scope.c_str(),
+                                  static_cast<int>(effective_scope.size()), SQLITE_TRANSIENT);
 
-                // Collect and bind primitive values
-                auto values = m.collect_values();
                 for (const auto& prop : schema.properties) {
-                    if (prop.kind == property_kind::primitive) {
+                    if (prop.kind == property_kind::primitive && prop.name != "scopeKey") {
                         if (prop.is_geo_bounds) {
                             // geo_bounds: bind 4 expanded columns
                             std::array<std::string, 4> suffixes = {"_minLat", "_maxLat", "_minLon", "_maxLon"};
@@ -1364,12 +1399,19 @@ public:
                 global_id_t actual_gid = gid;
 
                 // For upsert, last_insert_rowid returns 0 if only update happened
-                if (!conflict_columns.empty() && id == 0) {
+                if (!effective_conflict_columns.empty() && id == 0) {
                     // Query back to get actual id/globalId
                     std::ostringstream where;
                     std::vector<column_value_t> params;
                     bool first = true;
-                    for (const auto& col : conflict_columns) {
+                    for (const auto& col : effective_conflict_columns) {
+                        if (col == "scopeKey") {
+                            if (!first) where << " AND ";
+                            where << "scopeKey = ?";
+                            params.push_back(effective_scope);
+                            first = false;
+                            continue;
+                        }
                         for (const auto& [name, val] : values) {
                             if (name == col) {
                                 if (!first) where << " AND ";
@@ -1380,8 +1422,8 @@ public:
                             }
                         }
                     }
-                    auto rows = query_read("SELECT id, globalId FROM " + schema.table_name +
-                                                " WHERE " + where.str(), params);
+                    auto rows = db_->query("SELECT id, globalId FROM " + schema.table_name +
+                                           " WHERE " + where.str(), params);
                     if (!rows.empty()) {
                         actual_id = std::get<int64_t>(rows[0].at("id"));
                         actual_gid = std::get<std::string>(rows[0].at("globalId"));
@@ -1394,6 +1436,7 @@ public:
                 m.table_name_ = schema.table_name;
                 m.id_ = actual_id;
                 m.global_id_ = actual_gid;
+                m.scope_key_ = effective_scope;
                 m.bind_to_db();
 
                 results.push_back(std::move(m));
@@ -1427,7 +1470,11 @@ public:
     template<typename T>
     void bind_managed(managed<T>& obj, const model_schema& schema,
                       const std::vector<std::string>& conflict_columns = {},
-                      const std::string& preserved_global_id = "") {
+                      const std::string& preserved_global_id = "",
+                      const std::string& scope_key = kDefaultScopeKey) {
+        const std::string effective_scope = scope_key.empty() ? std::string(kDefaultScopeKey) : scope_key;
+        const auto effective_conflict_columns = resolve_conflict_columns_for_table_(schema.table_name, conflict_columns);
+
         // Convert property_descriptors to column_defs for table creation
         std::vector<column_def> columns;
         columns.reserve(schema.properties.size());
@@ -1438,7 +1485,7 @@ public:
         // Ensure table exists
         db_->ensure_table({schema.table_name, columns});
 
-        // Collect values and add globalId.
+        // Collect values and add globalId + scopeKey.
         //
         // `preserved_global_id` arrives from sync replay (and from
         // any other caller bridge — Swift `add(_:preservingGlobalId:)`,
@@ -1462,9 +1509,12 @@ public:
         // tables) and the geo-list parent_id, so the canonical form
         // is enforced uniformly downstream.
         auto values = obj.collect_values();
-        auto gid = preserved_global_id.empty() ? generate_global_id() : preserved_global_id;
-        std::transform(gid.begin(), gid.end(), gid.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        values.erase(std::remove_if(values.begin(), values.end(),
+                                    [](const auto& kv) { return kv.first == "scopeKey"; }),
+                     values.end());
+        auto gid = compute_insert_global_id_(
+            effective_scope, schema.table_name, effective_conflict_columns, values, preserved_global_id);
+        values.insert(values.begin(), {"scopeKey", effective_scope});
         values.insert(values.begin(), {"globalId", gid});
 
         // Ensure vec0 tables exist for any vector columns (with triggers)
@@ -1485,78 +1535,110 @@ public:
             }
         }
 
-        // Insert row (triggers will handle vec0 sync)
-        // For an upsert, the insert may resolve to an UPDATE of an existing row that a
-        // live @Model instance is backing. That UPDATE never runs a Swift setter, so signal
-        // flush_changes (which runs synchronously on this thread inside db_->insert for a
-        // file DB) to populate changed_fields and fire the live instance's object observers.
-        // Harmless on a pure INSERT: the new row has no registered observer yet.
-        if (!conflict_columns.empty()) {
-            tls_notify_local_object_observers_ = true;
-        }
-        auto id = db_->insert(schema.table_name, values, conflict_columns);
-
-        // Upserts must rebind to the row that actually holds the data: when
-        // ON CONFLICT takes the DO UPDATE path the pre-existing row keeps its
-        // id AND globalId — binding the object to the freshly generated gid
-        // would point every subsequent link write (junction rows reference
-        // rows by globalId) at a row that doesn't exist. insert() reports the
-        // affected rowid via RETURNING (0 for DO NOTHING); re-read identity on
-        // the WRITE connection — read_db() can't see rows inside an open
-        // transaction.
-        primary_key_t actual_id = id;
-        global_id_t actual_gid = gid;
-        if (!conflict_columns.empty()) {
-            if (id != 0) {
-                auto rows = db_->query(
-                    "SELECT globalId FROM " + schema.table_name + " WHERE id = ?", {id});
-                if (!rows.empty()) {
-                    actual_gid = std::get<std::string>(rows[0].at("globalId"));
-                }
-            } else {
-                // DO NOTHING hit a conflict: look the row up by its conflict key.
-                std::ostringstream where;
-                std::vector<column_value_t> params;
-                bool first = true;
-                for (const auto& col : conflict_columns) {
-                    for (const auto& [name, val] : values) {
-                        if (name == col) {
-                            if (!first) where << " AND ";
-                            where << col << " = ?";
-                            params.push_back(val);
-                            first = false;
-                            break;
-                        }
-                    }
-                }
-                auto rows = db_->query("SELECT id, globalId FROM " + schema.table_name +
-                                       " WHERE " + where.str(), params);
-                if (!rows.empty()) {
-                    actual_id = std::get<int64_t>(rows[0].at("id"));
-                    actual_gid = std::get<std::string>(rows[0].at("globalId"));
+        // Ensure geo-bounds list tables exist before opening the insert transaction
+        // so parent insert + geo-list rows commit atomically as one transaction.
+        bool has_pending_geo_lists = false;
+        if constexpr (has_geo_bounds_lists<managed<T>>::value) {
+            auto geo_lists = obj.collect_geo_bounds_lists();
+            for (const auto& [prop_name, bounds_list] : geo_lists) {
+                if (!bounds_list.empty()) {
+                    ensure_geo_bounds_list_table(schema.table_name, prop_name);
+                    has_pending_geo_lists = true;
                 }
             }
         }
 
-        // Bind the managed object to the database
-        obj.db_ = db_.get();
-        obj.lattice_ = this;
-        obj.table_name_ = schema.table_name;
-        obj.id_ = actual_id;
-        obj.global_id_ = actual_gid;
+        const bool started_geo_txn = has_pending_geo_lists && !db_->is_in_transaction();
+        if (started_geo_txn) {
+            db_->begin_transaction();
+        }
+        try {
+            // Insert row (triggers will handle vec0 sync)
+            // For an upsert, the insert may resolve to an UPDATE of an existing row that a
+            // live @Model instance is backing. That UPDATE never runs a Swift setter, so signal
+            // flush_changes (which runs synchronously on this thread inside db_->insert for a
+            // file DB) to populate changed_fields and fire the live instance's object observers.
+            // Harmless on a pure INSERT: the new row has no registered observer yet.
+            if (!effective_conflict_columns.empty()) {
+                tls_notify_local_object_observers_ = true;
+            }
+            auto id = db_->insert(schema.table_name, values, effective_conflict_columns);
 
-        // Bind all properties so writes go to DB
-        obj.bind_to_db();
+            // Upserts must rebind to the row that actually holds the data: when
+            // ON CONFLICT takes the DO UPDATE path the pre-existing row keeps its
+            // id AND globalId — binding the object to the freshly generated gid
+            // would point every subsequent link write (junction rows reference
+            // rows by globalId) at a row that doesn't exist. insert() reports the
+            // affected rowid via RETURNING (0 for DO NOTHING); re-read identity on
+            // the WRITE connection — read_db() can't see rows inside an open
+            // transaction.
+            primary_key_t actual_id = id;
+            global_id_t actual_gid = gid;
+            if (!effective_conflict_columns.empty()) {
+                if (id != 0) {
+                    auto rows = db_->query(
+                        "SELECT globalId FROM " + schema.table_name + " WHERE id = ?", {id});
+                    if (!rows.empty()) {
+                        actual_gid = std::get<std::string>(rows[0].at("globalId"));
+                    }
+                } else {
+                    // DO NOTHING hit a conflict: look the row up by its conflict key.
+                    std::ostringstream where;
+                    std::vector<column_value_t> params;
+                    bool first = true;
+                    for (const auto& col : effective_conflict_columns) {
+                        for (const auto& [name, val] : values) {
+                            if (name == col) {
+                                if (!first) where << " AND ";
+                                where << col << " = ?";
+                                params.push_back(val);
+                                first = false;
+                                break;
+                            }
+                        }
+                    }
+                    auto rows = db_->query("SELECT id, globalId FROM " + schema.table_name +
+                                           " WHERE " + where.str(), params);
+                    if (!rows.empty()) {
+                        actual_id = std::get<int64_t>(rows[0].at("id"));
+                        actual_gid = std::get<std::string>(rows[0].at("globalId"));
+                    }
+                }
+            }
 
-        // Persist geo_bounds lists (must happen after bind_to_db so properties are bound)
-        persist_geo_bounds_lists(obj, schema.table_name, actual_gid);
+            // Bind the managed object to the database
+            obj.db_ = db_.get();
+            obj.lattice_ = this;
+            obj.table_name_ = schema.table_name;
+            obj.id_ = actual_id;
+            obj.global_id_ = actual_gid;
+            obj.scope_key_ = effective_scope;
+
+            // Bind all properties so writes go to DB
+            obj.bind_to_db();
+
+            // Persist geo_bounds lists (must happen after bind_to_db so properties are bound)
+            persist_geo_bounds_lists(obj, schema.table_name, actual_gid, effective_scope);
+
+            if (started_geo_txn) {
+                db_->commit();
+            }
+        } catch (...) {
+            if (started_geo_txn && db_->is_in_transaction()) {
+                try { db_->rollback(); } catch (...) {}
+            }
+            throw;
+        }
     }
 
     // Persist geo_bounds lists if the managed type supports them
     // Uses the global has_geo_bounds_lists trait defined at namespace level
     template<typename ManagedT>
-    void persist_geo_bounds_lists(ManagedT& obj, const std::string& table_name, const std::string& global_id) {
+    void persist_geo_bounds_lists(ManagedT& obj, const std::string& table_name,
+                                  const std::string& global_id,
+                                  const std::string& scope_key = kDefaultScopeKey) {
         if constexpr (has_geo_bounds_lists<ManagedT>::value) {
+            const std::string effective_scope = scope_key.empty() ? std::string(kDefaultScopeKey) : scope_key;
             auto geo_lists = obj.collect_geo_bounds_lists();
             for (const auto& [prop_name, bounds_list] : geo_lists) {
                 if (!bounds_list.empty()) {
@@ -1567,13 +1649,59 @@ public:
                     std::string list_table = "_" + table_name + "_" + prop_name;
                     for (const auto& bounds : bounds_list) {
                         std::string sql = "INSERT INTO " + list_table +
-                            " (parent_id, minLat, maxLat, minLon, maxLon) VALUES (?, ?, ?, ?, ?)";
-                        db_->execute(sql, {global_id, bounds.min_lat, bounds.max_lat, bounds.min_lon, bounds.max_lon});
+                            " (parent_id, scopeKey, minLat, maxLat, minLon, maxLon) VALUES (?, ?, ?, ?, ?, ?)";
+                        db_->execute(sql, {global_id, effective_scope, bounds.min_lat, bounds.max_lat, bounds.min_lon, bounds.max_lon});
                     }
                 }
             }
         }
     }
+
+    /// Return a scoped view pinned to `scope_key`. All writes auto-stamp
+    /// `scopeKey` and all queries/counts/FTS5/vec0/R*Tree/observers auto-filter
+    /// by `scopeKey`.
+    scoped_lattice_view scoped(const std::string& scope_key);
+
+    /// Outbox-suppressed local eviction of all rows belonging to `scope_key`
+    /// across model, link, virtual-link, union, geo-list, FTS5, R*Tree, vec0,
+    /// and `_lattice_hlc_meta` tables, resetting `_lattice_scopes.watermark_seq`
+    /// to 0. Does NOT emit AuditLog DELETEs or `_lattice_sync_outbox_v2` entries.
+    evict_scope_result evict_scope(const std::string& scope_key);
+
+    /// Touch `_lattice_scopes.last_accessed_at` for LRU tracking (upserts the
+    /// scope row if absent).
+    void touch_scope(const std::string& scope_key);
+
+    /// Compute the next ASCII `COLLATE "C"` fractional-index `ord` key for
+    /// appending to `link_table` under parent `lhs`.
+    std::string next_list_ord(const std::string& link_table, const std::string& lhs);
+
+    struct fts5_result {
+        primary_key_t row_id = 0;
+        std::string global_id;
+        double rank = 0.0;
+    };
+
+    /// Full-text search over an FTS5 index (`_<model_table>_<column_name>_fts`)
+    /// joined to `main.<model_table>`. Optional `where_clause` filters on the
+    /// joined model table aliased as `m` (e.g., `m.scopeKey = ?`).
+    std::vector<fts5_result> fts5_query(
+        const std::string& model_table,
+        const std::string& column_name,
+        const std::string& match_query,
+        int limit = 100,
+        const std::optional<std::string>& where_clause = std::nullopt,
+        const std::vector<column_value_t>& params = {});
+
+    /// Spatial bounding-box query over either a single `geo_bounds` R*Tree or a
+    /// `geo_bounds` list table (`_<model_table>_<geo_column>` + `_rtree`).
+    /// Optional `where_clause` filters on `main.<model_table>` (aliased as `m`).
+    std::vector<database::row_t> rtree_query(
+        const std::string& model_table,
+        const std::string& geo_column,
+        const geo_bounds& bbox,
+        const std::optional<std::string>& where_clause = std::nullopt,
+        const std::vector<column_value_t>& params = {});
 
     // ========================================================================
     // Query API - matches Swift's lattice.objects(T.self) pattern
@@ -1666,6 +1794,7 @@ public:
             auto& batch = change_buffer_.back();
             batch.notify_local_objects = std::exchange(tls_notify_local_object_observers_, false);
             batch.applying_remote = applying_remote_changes_.load(std::memory_order_acquire);
+            batch.suppress_sync_upload = tls_evicting_scope_;
             committed_change_buffer_.splice(committed_change_buffer_.end(), change_buffer_);
         }
     }
@@ -1728,7 +1857,7 @@ public:
         LOG_DEBUG("flush_changes", "Called");
         std::list<std::tuple<std::string, std::string, int64_t, std::string>> changes;
         uint64_t epochs = 0;
-        bool notify_local_objects = false, applying_remote = false;
+        bool notify_local_objects = false, applying_remote = false, suppress_sync_upload = false;
         {
             std::lock_guard<std::mutex> lock(change_buffer_mutex_);
             if ((committed_change_buffer_.empty() && committed_empty_epochs_ == 0) || is_flushing_) return false;
@@ -1738,6 +1867,7 @@ public:
                 auto& batch = committed_change_buffer_.front();
                 notify_local_objects = batch.notify_local_objects;
                 applying_remote = batch.applying_remote;
+                suppress_sync_upload = batch.suppress_sync_upload;
                 changes.splice(changes.end(), batch.rows);
                 committed_change_buffer_.pop_front();
                 ++epochs;
@@ -1873,6 +2003,107 @@ public:
         std::vector<change_event> events;
         events.reserve(changes.size() * 2);   // roughly one model + one audit per change
 
+        // Track model rows already inserted or deleted in this same batch so
+        // internal-table cascade writes don't synthesize redundant parent UPDATEs
+        // (or cross-scope broadcast wakeups when a row is inserted/deleted/evicted).
+        std::set<std::pair<std::string, int64_t>> batch_inserted_or_deleted;
+        std::unordered_set<std::string> batch_deleted_tables;
+        for (const auto& [table, op, row_id, global_id] : changes) {
+            if (table == "AuditLog" || internal_table_parents.count(table)) continue;
+            if ((op == "INSERT" || op == "DELETE") && row_id > 0) {
+                batch_inserted_or_deleted.emplace(table, row_id);
+            }
+            if (op == "DELETE") {
+                batch_deleted_tables.insert(table);
+            }
+        }
+
+        // Helper to resolve an internal-table change to its specific owning parent
+        // row (id, globalId) so scoped observers never wake on unrelated scopes.
+        auto resolve_internal_parent = [&](const std::string& internal_tbl,
+                                           const std::string& internal_op,
+                                           int64_t internal_rowid,
+                                           const std::string& parent_tbl,
+                                           const std::string& prop_name)
+            -> std::pair<int64_t, std::string> {
+            if (internal_op == "DELETE" || internal_rowid <= 0) {
+                return {0, ""};
+            }
+            try {
+                const auto cols = db_->get_table_info(internal_tbl);
+                std::string owner_gid;
+                if (cols.count("parent_id") > 0) {
+                    auto r = db_->query(
+                        "SELECT parent_id FROM \"" + internal_tbl + "\" WHERE rowid = ? LIMIT 1",
+                        {internal_rowid});
+                    if (!r.empty()) {
+                        auto pit = r[0].find("parent_id");
+                        if (pit != r[0].end() && std::holds_alternative<std::string>(pit->second)) {
+                            owner_gid = std::get<std::string>(pit->second);
+                        }
+                    }
+                } else if (cols.count("lhs") > 0) {
+                    auto r = db_->query(
+                        "SELECT lhs FROM \"" + internal_tbl + "\" WHERE rowid = ? LIMIT 1",
+                        {internal_rowid});
+                    if (!r.empty()) {
+                        auto lit = r[0].find("lhs");
+                        if (lit != r[0].end() && std::holds_alternative<std::string>(lit->second)) {
+                            owner_gid = std::get<std::string>(lit->second);
+                        }
+                    }
+                } else if (cols.count("case") > 0 && cols.count("globalId") > 0 && !prop_name.empty()) {
+                    auto r = db_->query(
+                        "SELECT globalId FROM \"" + internal_tbl + "\" WHERE rowid = ? LIMIT 1",
+                        {internal_rowid});
+                    if (!r.empty()) {
+                        auto git = r[0].find("globalId");
+                        if (git != r[0].end() && std::holds_alternative<std::string>(git->second)) {
+                            const auto& union_gid = std::get<std::string>(git->second);
+                            auto pr = db_->query(
+                                "SELECT id, globalId FROM \"" + parent_tbl + "\" WHERE \"" + prop_name + "\" = ? LIMIT 1",
+                                {union_gid});
+                            if (!pr.empty()) {
+                                int64_t pid = 0;
+                                std::string pgid;
+                                auto id_it = pr[0].find("id");
+                                if (id_it != pr[0].end() && std::holds_alternative<int64_t>(id_it->second)) {
+                                    pid = std::get<int64_t>(id_it->second);
+                                }
+                                auto pg_it = pr[0].find("globalId");
+                                if (pg_it != pr[0].end() && std::holds_alternative<std::string>(pg_it->second)) {
+                                    pgid = std::get<std::string>(pg_it->second);
+                                }
+                                return {pid, pgid};
+                            }
+                        }
+                    }
+                    return {0, ""};
+                }
+                if (!owner_gid.empty()) {
+                    auto pr = db_->query(
+                        "SELECT id, globalId FROM \"" + parent_tbl + "\" WHERE globalId = ? LIMIT 1",
+                        {owner_gid});
+                    if (!pr.empty()) {
+                        int64_t pid = 0;
+                        std::string pgid = owner_gid;
+                        auto id_it = pr[0].find("id");
+                        if (id_it != pr[0].end() && std::holds_alternative<int64_t>(id_it->second)) {
+                            pid = std::get<int64_t>(id_it->second);
+                        }
+                        auto pg_it = pr[0].find("globalId");
+                        if (pg_it != pr[0].end() && std::holds_alternative<std::string>(pg_it->second)) {
+                            pgid = std::get<std::string>(pg_it->second);
+                        }
+                        return {pid, pgid};
+                    }
+                }
+            } catch (const db_error&) {
+                // Fall back to broadcast if internal/parent lookup is unavailable.
+            }
+            return {0, ""};
+        };
+
         // Pass 1: model changes + internal-table → parent-UPDATE translation.
         for (const auto& [table, op, row_id, global_id] : changes) {
             auto it = internal_table_parents.find(table);
@@ -1907,10 +2138,22 @@ public:
                         events.emplace_back(table, op, row_id, global_id, "");
                         first_notify = false;
                     }
-                    // Parent-table UPDATE with row_id=0 + changed_fields = broadcast
-                    // mode in notify_changes_batched (fires per-object observers on
-                    // every live row of `parent_table`).
-                    events.emplace_back(parent_table, "UPDATE", 0, "", changed_fields);
+
+                    // Suppress redundant synthetic parent UPDATE when this internal-table
+                    // DELETE is part of `evict_scope` or cascades from deleting the parent
+                    // table in the same transaction; otherwise resolve exact parent identity
+                    // when available so scoped observers stay strictly isolated.
+                    if (op == "DELETE" && (suppress_sync_upload || batch_deleted_tables.count(parent_table) > 0)) {
+                        pos = (semi == std::string::npos) ? meta_value.size() : semi + 1;
+                        continue;
+                    }
+                    auto [parent_row_id, parent_gid] = resolve_internal_parent(
+                        table, op, row_id, parent_table, property_name);
+                    if (parent_row_id > 0 && batch_inserted_or_deleted.count({parent_table, parent_row_id}) > 0) {
+                        pos = (semi == std::string::npos) ? meta_value.size() : semi + 1;
+                        continue;
+                    }
+                    events.emplace_back(parent_table, "UPDATE", parent_row_id, parent_gid, changed_fields);
 
                     pos = (semi == std::string::npos) ? meta_value.size() : semi + 1;
                 }
@@ -2100,7 +2343,7 @@ public:
         // already cause the synchronizer to pick up ALL unsynced entries including
         // internal ones). Dispatch via scheduler to avoid calling sync_now() from
         // within the WAL hook — synchronous calls race with WebSocket ACK handlers.
-        if (had_internal_changes && !triggered_regular_audit) {
+        if (had_internal_changes && !triggered_regular_audit && !suppress_sync_upload) {
             trigger_sync_upload();
         }
 
@@ -5177,22 +5420,29 @@ public:
         }
     }
 
-    // Create a link table on demand (public for managed<T*> access)
+    // Create a link table on demand (public for managed<T*> access).
+    // `is_list = true` (to-many List<T>): adds fractional-index `ord TEXT COLLATE "C" NOT NULL DEFAULT ''`,
+    // backfills existing Epoch 9 rows from `ROW_NUMBER() OVER (PARTITION BY lhs ORDER BY rowid)`,
+    // and installs `(lhs, ord COLLATE "C", rhs)` index.
     void ensure_link_table(const std::string& link_table_name,
                            const std::string& parent_table = "",
-                           const std::string& rhs_target_table = "") {
+                           const std::string& rhs_target_table = "",
+                           bool is_list = true) {
         // Register as internal table — AuditLog entries won't be surfaced to observers.
         // Changes are translated into UPDATE notifications on the parent table.
         register_internal_table(link_table_name, parent_table);
         note_link_table(link_table_name, rhs_target_table);
 
         if (!db_->table_exists(link_table_name)) {
-            // Create link table with globalId for sync and PRIMARY KEY to prevent duplicates
-            // Matches Lattice.swift's createLinkTable()
+            // Create link table with globalId, scopeKey, and (for lists) ord.
             std::string sql = "CREATE TABLE IF NOT EXISTS " + link_table_name + "("
                 "lhs TEXT NOT NULL, "
                 "rhs TEXT NOT NULL, "
-                "globalId TEXT UNIQUE COLLATE NOCASE DEFAULT ("
+                "scopeKey TEXT NOT NULL DEFAULT 'default', ";
+            if (is_list) {
+                sql += "ord TEXT COLLATE BINARY NOT NULL DEFAULT '', ";
+            }
+            sql += "globalId TEXT UNIQUE COLLATE NOCASE DEFAULT ("
                     "lower(hex(randomblob(4))) || '-' || "
                     "lower(hex(randomblob(2))) || '-' || "
                     "'4' || substr(lower(hex(randomblob(2))),2) || '-' || "
@@ -5203,6 +5453,57 @@ public:
                 "PRIMARY KEY(lhs, rhs)"
             ")";
             db_->execute(sql);
+        } else {
+            // Epoch 9 -> 10 migration for existing link tables
+            auto cols = db_->get_table_info(link_table_name);
+            bool need_scope_backfill = false;
+            if (cols.find("scopeKey") == cols.end()) {
+                db_->execute("ALTER TABLE " + link_table_name +
+                             " ADD COLUMN scopeKey TEXT NOT NULL DEFAULT 'default'");
+                need_scope_backfill = !parent_table.empty();
+            }
+            bool need_ord_backfill = false;
+            if (is_list) {
+                if (cols.find("ord") == cols.end()) {
+                    db_->execute("ALTER TABLE " + link_table_name +
+                                 " ADD COLUMN ord TEXT COLLATE BINARY NOT NULL DEFAULT ''");
+                    need_ord_backfill = true;
+                } else {
+                    auto unranked = db_->query(
+                        "SELECT 1 FROM " + link_table_name + " WHERE ord = '' LIMIT 1");
+                    need_ord_backfill = !unranked.empty();
+                }
+            }
+            if (need_scope_backfill || need_ord_backfill) {
+                const int64_t prev_disabled = read_sync_disabled_flag();
+                db_->execute("UPDATE _SyncControl SET disabled = 1 WHERE id = 1");
+                try {
+                    if (need_scope_backfill && db_->table_exists(parent_table)) {
+                        auto pcols = db_->get_table_info(parent_table);
+                        if (pcols.find("scopeKey") != pcols.end()) {
+                            db_->execute(
+                                "UPDATE " + link_table_name + " SET scopeKey = COALESCE("
+                                "(SELECT scopeKey FROM " + parent_table +
+                                " WHERE globalId = " + link_table_name + ".lhs LIMIT 1), 'default')");
+                        }
+                    }
+                    if (need_ord_backfill) {
+                        db_->execute(
+                            "WITH ranked AS ("
+                            "  SELECT rowid AS rid, "
+                            "         'a' || printf('%010d', ROW_NUMBER() OVER (PARTITION BY lhs ORDER BY rowid)) AS new_ord "
+                            "  FROM " + link_table_name +
+                            ") "
+                            "UPDATE " + link_table_name + " "
+                            "SET ord = (SELECT new_ord FROM ranked WHERE ranked.rid = " + link_table_name + ".rowid) "
+                            "WHERE ord = ''");
+                    }
+                    db_->execute("UPDATE _SyncControl SET disabled = ? WHERE id = 1", {prev_disabled});
+                } catch (...) {
+                    db_->execute("UPDATE _SyncControl SET disabled = ? WHERE id = 1", {prev_disabled});
+                    throw;
+                }
+            }
         }
 
         // Parent/target lookups traverse links in the opposite direction from the
@@ -5210,13 +5511,21 @@ public:
         // including existing tables; otherwise every child query scans all links.
         db_->execute("CREATE INDEX IF NOT EXISTS idx_" + link_table_name +
                      "_rhs_lhs ON " + link_table_name + "(rhs, lhs)");
+        db_->execute("CREATE INDEX IF NOT EXISTS idx_" + link_table_name +
+                     "_scopeKey_lhs ON " + link_table_name + "(scopeKey, lhs)");
+        if (is_list) {
+            db_->execute("CREATE INDEX IF NOT EXISTS idx_" + link_table_name +
+                         "_lhs_ord_rhs ON " + link_table_name + "(lhs, ord COLLATE BINARY, rhs)");
+        }
 
-        // Always ensure audit triggers exist (CREATE TRIGGER IF NOT EXISTS is safe)
+        // Always ensure audit triggers match current LocalHistoryMode
         create_link_table_triggers(link_table_name);
     }
 
-    // Create a virtual link table on demand (for VirtualList - polymorphic collections)
-    void ensure_virtual_link_table(const std::string& link_table_name, const std::string& parent_table = "") {
+    // Create a virtual link table on demand (for VirtualList / VirtualLink - polymorphic collections)
+    void ensure_virtual_link_table(const std::string& link_table_name,
+                                   const std::string& parent_table = "",
+                                   bool is_list = true) {
         register_internal_table(link_table_name, parent_table);
         note_virtual_link_table(link_table_name);
 
@@ -5226,7 +5535,11 @@ public:
                 "lhs TEXT NOT NULL, "
                 "rhs TEXT NOT NULL, "
                 "rhs_type TEXT NOT NULL, "
-                "globalId TEXT UNIQUE COLLATE NOCASE DEFAULT ("
+                "scopeKey TEXT NOT NULL DEFAULT 'default', ";
+            if (is_list) {
+                sql += "ord TEXT COLLATE BINARY NOT NULL DEFAULT '', ";
+            }
+            sql += "globalId TEXT UNIQUE COLLATE NOCASE DEFAULT ("
                     "lower(hex(randomblob(4))) || '-' || "
                     "lower(hex(randomblob(2))) || '-' || "
                     "'4' || substr(lower(hex(randomblob(2))),2) || '-' || "
@@ -5237,9 +5550,67 @@ public:
                 "PRIMARY KEY(lhs, rhs_type, rhs)"
             ")";
             db_->execute(sql);
+        } else {
+            // Epoch 9 -> 10 migration for existing virtual link tables
+            auto cols = db_->get_table_info(link_table_name);
+            bool need_scope_backfill = false;
+            if (cols.find("scopeKey") == cols.end()) {
+                db_->execute("ALTER TABLE " + link_table_name +
+                             " ADD COLUMN scopeKey TEXT NOT NULL DEFAULT 'default'");
+                need_scope_backfill = !parent_table.empty();
+            }
+            bool need_ord_backfill = false;
+            if (is_list) {
+                if (cols.find("ord") == cols.end()) {
+                    db_->execute("ALTER TABLE " + link_table_name +
+                                 " ADD COLUMN ord TEXT COLLATE BINARY NOT NULL DEFAULT ''");
+                    need_ord_backfill = true;
+                } else {
+                    auto unranked = db_->query(
+                        "SELECT 1 FROM " + link_table_name + " WHERE ord = '' LIMIT 1");
+                    need_ord_backfill = !unranked.empty();
+                }
+            }
+            if (need_scope_backfill || need_ord_backfill) {
+                const int64_t prev_disabled = read_sync_disabled_flag();
+                db_->execute("UPDATE _SyncControl SET disabled = 1 WHERE id = 1");
+                try {
+                    if (need_scope_backfill && db_->table_exists(parent_table)) {
+                        auto pcols = db_->get_table_info(parent_table);
+                        if (pcols.find("scopeKey") != pcols.end()) {
+                            db_->execute(
+                                "UPDATE " + link_table_name + " SET scopeKey = COALESCE("
+                                "(SELECT scopeKey FROM " + parent_table +
+                                " WHERE globalId = " + link_table_name + ".lhs LIMIT 1), 'default')");
+                        }
+                    }
+                    if (need_ord_backfill) {
+                        db_->execute(
+                            "WITH ranked AS ("
+                            "  SELECT rowid AS rid, "
+                            "         'a' || printf('%010d', ROW_NUMBER() OVER (PARTITION BY lhs ORDER BY rowid)) AS new_ord "
+                            "  FROM " + link_table_name +
+                            ") "
+                            "UPDATE " + link_table_name + " "
+                            "SET ord = (SELECT new_ord FROM ranked WHERE ranked.rid = " + link_table_name + ".rowid) "
+                            "WHERE ord = ''");
+                    }
+                    db_->execute("UPDATE _SyncControl SET disabled = ? WHERE id = 1", {prev_disabled});
+                } catch (...) {
+                    db_->execute("UPDATE _SyncControl SET disabled = ? WHERE id = 1", {prev_disabled});
+                    throw;
+                }
+            }
         }
 
-        // Always ensure audit triggers exist (CREATE TRIGGER IF NOT EXISTS is safe)
+        db_->execute("CREATE INDEX IF NOT EXISTS idx_" + link_table_name +
+                     "_scopeKey_lhs ON " + link_table_name + "(scopeKey, lhs)");
+        if (is_list) {
+            db_->execute("CREATE INDEX IF NOT EXISTS idx_" + link_table_name +
+                         "_lhs_ord_rhs ON " + link_table_name + "(lhs, ord COLLATE BINARY, rhs)");
+        }
+
+        // Always ensure audit triggers match current LocalHistoryMode
         create_virtual_link_table_triggers(link_table_name);
     }
 
@@ -5304,7 +5675,32 @@ private:
                 if (needs_rebuild) break;
             }
             if (!needs_rebuild) {
-                if (audit_real_precision_stale(union_table_name, columns)) {
+                if (existing_cols.find("scopeKey") == existing_cols.end()) {
+                    db_->execute("ALTER TABLE " + union_table_name +
+                                 " ADD COLUMN scopeKey TEXT NOT NULL DEFAULT 'default'");
+                    if (!parent_table.empty() && !property_name.empty() && db_->table_exists(parent_table)) {
+                        auto pcols = db_->get_table_info(parent_table);
+                        if (pcols.find("scopeKey") != pcols.end() && pcols.find(property_name) != pcols.end()) {
+                            const int64_t prev_disabled = read_sync_disabled_flag();
+                            db_->execute("UPDATE _SyncControl SET disabled = 1 WHERE id = 1");
+                            try {
+                                db_->execute(
+                                    "UPDATE " + union_table_name + " SET scopeKey = COALESCE("
+                                    "(SELECT scopeKey FROM " + parent_table +
+                                    " WHERE " + property_name + " = " + union_table_name + ".globalId LIMIT 1), 'default')");
+                                db_->execute("UPDATE _SyncControl SET disabled = ? WHERE id = 1", {prev_disabled});
+                            } catch (...) {
+                                db_->execute("UPDATE _SyncControl SET disabled = ? WHERE id = 1", {prev_disabled});
+                                throw;
+                            }
+                        }
+                    }
+                }
+                db_->execute("CREATE INDEX IF NOT EXISTS idx_" + union_table_name +
+                             "_scopeKey ON " + union_table_name + "(scopeKey)");
+                db_->execute("CREATE INDEX IF NOT EXISTS idx_" + union_table_name +
+                             "_scopeKey_case ON " + union_table_name + "(scopeKey, \"case\")");
+                if (audit_triggers_stale_for_mode_(union_table_name, columns)) {
                     drop_model_table_triggers(union_table_name);
                     create_model_table_triggers(union_table_name, columns);
                 }
@@ -5328,6 +5724,8 @@ private:
             // Drop old triggers + rename
             drop_model_table_triggers(union_table_name);
             db_->execute("DROP INDEX IF EXISTS idx_" + union_table_name + "_case");
+            db_->execute("DROP INDEX IF EXISTS idx_" + union_table_name + "_scopeKey");
+            db_->execute("DROP INDEX IF EXISTS idx_" + union_table_name + "_scopeKey_case");
             db_->execute("ALTER TABLE " + union_table_name + " RENAME TO " + union_table_name + "_old");
 
             // Rename also rewrites views and foreign-key clauses. Rebuilding
@@ -5359,6 +5757,7 @@ private:
             <<   "substr(lower(hex(randomblob(2))),2) || '-' || "
             <<   "lower(hex(randomblob(6)))"
             << "), "
+            << "scopeKey TEXT NOT NULL DEFAULT 'default', "
             << "\"case\" TEXT NOT NULL";
 
         for (const auto& c : desc.cases) {
@@ -5448,6 +5847,10 @@ private:
 
         db_->execute("CREATE INDEX IF NOT EXISTS idx_" + union_table_name +
                      "_case ON " + union_table_name + "(\"case\")");
+        db_->execute("CREATE INDEX IF NOT EXISTS idx_" + union_table_name +
+                     "_scopeKey ON " + union_table_name + "(scopeKey)");
+        db_->execute("CREATE INDEX IF NOT EXISTS idx_" + union_table_name +
+                     "_scopeKey_case ON " + union_table_name + "(scopeKey, \"case\")");
         create_model_table_triggers(union_table_name, columns);
     }
 
@@ -6102,6 +6505,31 @@ public:
 
         // Check if table already exists
         if (db_->table_exists(list_table)) {
+            auto cols = db_->get_table_info(list_table);
+            if (cols.find("scopeKey") == cols.end()) {
+                db_->execute("ALTER TABLE " + list_table +
+                             " ADD COLUMN scopeKey TEXT NOT NULL DEFAULT 'default'");
+                if (db_->table_exists(model_table)) {
+                    auto pcols = db_->get_table_info(model_table);
+                    if (pcols.find("scopeKey") != pcols.end()) {
+                        const int64_t prev_disabled = read_sync_disabled_flag();
+                        db_->execute("UPDATE _SyncControl SET disabled = 1 WHERE id = 1");
+                        try {
+                            db_->execute(
+                                "UPDATE " + list_table + " SET scopeKey = COALESCE("
+                                "(SELECT scopeKey FROM " + model_table +
+                                " WHERE globalId = " + list_table + ".parent_id LIMIT 1), 'default')");
+                            db_->execute("UPDATE _SyncControl SET disabled = ? WHERE id = 1", {prev_disabled});
+                        } catch (...) {
+                            db_->execute("UPDATE _SyncControl SET disabled = ? WHERE id = 1", {prev_disabled});
+                            throw;
+                        }
+                    }
+                }
+            }
+            db_->execute("CREATE INDEX IF NOT EXISTS idx_" + list_table +
+                         "_scopeKey_parent ON " + list_table + "(scopeKey, parent_id)");
+            create_geo_bounds_list_triggers(list_table);
             return;
         }
 
@@ -6111,6 +6539,7 @@ public:
         sql << "CREATE TABLE IF NOT EXISTS " << list_table << "("
             << "id INTEGER PRIMARY KEY AUTOINCREMENT, "
             << "parent_id TEXT NOT NULL, "  // globalId of parent row
+            << "scopeKey TEXT NOT NULL DEFAULT 'default', "
             << "minLat REAL NOT NULL, "
             << "maxLat REAL NOT NULL, "
             << "minLon REAL NOT NULL, "
@@ -6126,10 +6555,12 @@ public:
             << ")";
         db_->execute(sql.str());
 
-        // Create index for efficient parent lookups
+        // Create index for efficient parent & scoped lookups
         std::string idx_sql = "CREATE INDEX IF NOT EXISTS idx_" +
             list_table + "_parent ON " + list_table + "(parent_id)";
         db_->execute(idx_sql);
+        db_->execute("CREATE INDEX IF NOT EXISTS idx_" +
+            list_table + "_scopeKey_parent ON " + list_table + "(scopeKey, parent_id)");
 
         // Create R*Tree virtual table for spatial indexing (if it doesn't exist)
         if (!db_->table_exists(rtree_table)) {
@@ -6179,6 +6610,35 @@ public:
 
     /// Create audit triggers for a geo_bounds list table (for sync/observation)
     void create_geo_bounds_list_triggers(const std::string& list_table) {
+        if (config_.local_history.mode == local_history_mode::none) {
+            db_->execute("DROP TRIGGER IF EXISTS Audit" + list_table + "Insert");
+            db_->execute("DROP TRIGGER IF EXISTS Audit" + list_table + "Delete");
+            return;
+        }
+        const bool header_only = (config_.local_history.mode == local_history_mode::bounded_header_ring);
+        const std::string insert_changed_fields = header_only
+            ? "'{}'"
+            : "json_object("
+              "'parent_id', json_object('kind', 2, 'value', NEW.parent_id),"
+              "'minLat', json_object('kind', 3, 'value', NEW.minLat),"
+              "'maxLat', json_object('kind', 3, 'value', NEW.maxLat),"
+              "'minLon', json_object('kind', 3, 'value', NEW.minLon),"
+              "'maxLon', json_object('kind', 3, 'value', NEW.maxLon)"
+              ")";
+        // Check if existing insert trigger matches the active local_history mode
+        {
+            auto existing = db_->query(
+                "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?",
+                {"Audit" + list_table + "Insert"});
+            if (!existing.empty()) {
+                const auto* sql_ptr = std::get_if<std::string>(&existing[0].at("sql"));
+                const bool has_header_only = sql_ptr && sql_ptr->find("'{}'") != std::string::npos;
+                if (has_header_only != header_only) {
+                    db_->execute("DROP TRIGGER IF EXISTS Audit" + list_table + "Insert");
+                    db_->execute("DROP TRIGGER IF EXISTS Audit" + list_table + "Delete");
+                }
+            }
+        }
         // INSERT trigger for AuditLog
         std::string insert_trigger = "CREATE TRIGGER IF NOT EXISTS Audit" + list_table + "Insert"
             " AFTER INSERT ON " + list_table +
@@ -6190,13 +6650,7 @@ public:
             "       'INSERT',"
             "       NEW.id,"
             "       NEW.globalId,"
-            "       json_object("
-            "           'parent_id', json_object('kind', 2, 'value', NEW.parent_id),"
-            "           'minLat', json_object('kind', 3, 'value', NEW.minLat),"
-            "           'maxLat', json_object('kind', 3, 'value', NEW.maxLat),"
-            "           'minLon', json_object('kind', 3, 'value', NEW.minLon),"
-            "           'maxLon', json_object('kind', 3, 'value', NEW.maxLon)"
-            "       ),"
+            "       " + insert_changed_fields + ","
             "       json_array('parent_id', 'minLat', 'maxLat', 'minLon', 'maxLon')"
             "   );"
             " END";
@@ -6615,7 +7069,8 @@ public:
                                        const std::vector<uint8_t>& query_vector,
                                        int k,
                                        distance_metric metric = distance_metric::l2,
-                                       const std::optional<std::string>& where_clause = std::nullopt) {
+                                       const std::optional<std::string>& where_clause = std::nullopt,
+                                       const std::vector<column_value_t>& where_params = {}) {
         std::string vec_table = "_" + model_table + "_" + column_name + "_vec";
 
         std::string dist_func;
@@ -6640,7 +7095,7 @@ public:
         if (db_->table_exists(vec_table)) {
             LOG_DEBUG("knn_query", "querying main vec table: %s", vec_table.c_str());
             auto main_results = knn_query_single(
-                "main", vec_table, model_table, dist_func, query_vector, k, where_clause);
+                "main", vec_table, model_table, dist_func, query_vector, k, where_clause, where_params);
             LOG_DEBUG("knn_query", "main query returned %zu results", main_results.size());
             results.insert(results.end(), main_results.begin(), main_results.end());
         }
@@ -6660,7 +7115,7 @@ public:
 
             LOG_DEBUG("knn_query", "querying attached vec table: %s.%s", alias.c_str(), vec_table.c_str());
             auto attached_results = knn_query_single(
-                "\"" + alias + "\"", vec_table, model_table, dist_func, query_vector, k, where_clause);
+                "\"" + alias + "\"", vec_table, model_table, dist_func, query_vector, k, where_clause, where_params);
             LOG_DEBUG("knn_query", "attached query returned %zu results", attached_results.size());
             results.insert(results.end(), attached_results.begin(), attached_results.end());
         }
@@ -6682,10 +7137,13 @@ public:
             const std::string& dist_func,
             const std::vector<uint8_t>& query_vector,
             int k,
-            const std::optional<std::string>& where_clause) {
+            const std::optional<std::string>& where_clause,
+            const std::vector<column_value_t>& where_params = {}) {
         std::string qualified_vec = schema + "." + vec_table;
 
         std::ostringstream sql;
+        std::vector<column_value_t> params;
+        params.push_back(query_vector);
         if (where_clause && !where_clause->empty()) {
             // With filter: JOIN model table (TEMP VIEW for UNION ALL) and apply WHERE clause
             sql << "SELECT v.global_id, " << dist_func << "(v.embedding, ?) as distance "
@@ -6693,6 +7151,7 @@ public:
                 << "JOIN " << model_table << " ON " << model_table << ".globalId = v.global_id "
                 << "WHERE " << *where_clause << " "
                 << "ORDER BY distance LIMIT " << k;
+            params.insert(params.end(), where_params.begin(), where_params.end());
         } else if (dist_func == "vec_distance_L2") {
             // No filter, L2: use vec0's native MATCH for fastest performance
             sql << "SELECT global_id, distance FROM " << qualified_vec
@@ -6706,7 +7165,7 @@ public:
 
         LOG_DEBUG("knn_query_single", "SQL: %s", sql.str().c_str());
         auto t0 = std::chrono::steady_clock::now();
-        auto rows = db_->query(sql.str(), {query_vector});
+        auto rows = db_->query(sql.str(), params);
         auto t1 = std::chrono::steady_clock::now();
         auto query_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
         LOG_DEBUG("knn_query_single", "query took %lldms, %zu rows", (long long)query_ms, rows.size());
@@ -6764,6 +7223,7 @@ protected:
 private:
     template<typename U> friend class query;
     template<typename U> friend class results;
+    friend class scoped_lattice_view;
     friend class synchronizer_base;
     friend class synchronizer;
 
@@ -6942,6 +7402,7 @@ private:
         change_buffer rows;
         bool notify_local_objects = false;
         bool applying_remote = false;
+        bool suppress_sync_upload = false;
     };
     std::list<change_batch> change_buffer_;
     std::list<change_batch> committed_change_buffer_;
@@ -6966,7 +7427,96 @@ public:
     /// on the writing thread (driven by the update/WAL hook inside sqlite3_step), so each
     /// write pairs with its own flush — no cross-thread race on a shared flag.
     static inline thread_local bool tls_notify_local_object_observers_ = false;
+
+    /// Set during `evict_scope()` so outbox hooks / sync upload triggers ignore
+    /// local scope-eviction DELETEs (`EVICT != DELETE`).
+    static inline thread_local bool tls_evicting_scope_ = false;
 private:
+
+    /// Resolve conflict columns for upsert: prefer Epoch 10 scoped `UNIQUE(scopeKey, ...)`
+    /// indexes, falling back to unscoped `<cols...>` only if the table has a raw legacy
+    /// unscoped unique index on `<cols...>` without a matching scoped index.
+    std::vector<std::string> resolve_conflict_columns_for_table_(
+        const std::string& table_name,
+        const std::vector<std::string>& conflict_columns) {
+        if (conflict_columns.empty()) return {};
+        const auto scoped = normalize_scoped_conflict_columns(conflict_columns);
+        if (scoped == conflict_columns) return scoped;
+        if (db_ && db_->table_exists(table_name)) {
+            auto idx_rows = db_->query("PRAGMA index_list(\"" + table_name + "\")");
+            bool has_scoped = false;
+            bool has_unscoped = false;
+            for (const auto& idx : idx_rows) {
+                auto u_it = idx.find("unique");
+                auto n_it = idx.find("name");
+                if (u_it == idx.end() || n_it == idx.end()) continue;
+                if (!std::holds_alternative<int64_t>(u_it->second) || std::get<int64_t>(u_it->second) == 0) continue;
+                if (!std::holds_alternative<std::string>(n_it->second)) continue;
+                const auto& idx_name = std::get<std::string>(n_it->second);
+                if (unique_index_matches_columns(idx_name, scoped)) {
+                    has_scoped = true;
+                    break;
+                }
+                if (unique_index_matches_columns(idx_name, conflict_columns)) {
+                    has_unscoped = true;
+                }
+            }
+            if (!has_scoped && has_unscoped) {
+                return conflict_columns;
+            }
+        }
+        return scoped;
+    }
+
+    /// Compute the globalId for an inserted row:
+    /// - Preserved explicit globalId (lowercased) if provided
+    /// - Deterministic RFC 4122 UUIDv5 over `(scopeKey, tableName, uniqueTuple)`
+    ///   (omitting `scopeKey` when `"default"` for legacy compatibility) when
+    ///   inserting via an `@Unique(..., allowsUpsert: true)` conflict key whose
+    ///   components are all non-null
+    /// - Random UUIDv4 otherwise.
+    std::string compute_insert_global_id_(
+        const std::string& scope_key,
+        const std::string& table_name,
+        const std::vector<std::string>& effective_conflict_columns,
+        const std::vector<std::pair<std::string, column_value_t>>& values,
+        const std::string& preserved_global_id) {
+        if (!preserved_global_id.empty()) {
+            std::string gid = preserved_global_id;
+            std::transform(gid.begin(), gid.end(), gid.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return gid;
+        }
+        if (!effective_conflict_columns.empty() &&
+            !(effective_conflict_columns.size() == 1 &&
+              (effective_conflict_columns[0] == "globalId" || effective_conflict_columns[0] == "id"))) {
+            std::vector<std::pair<std::string, column_value_t>> unique_tuple;
+            bool all_present_and_non_null = true;
+            for (const auto& col : effective_conflict_columns) {
+                if (col == "scopeKey") continue;
+                bool found = false;
+                for (const auto& [name, val] : values) {
+                    if (name == col) {
+                        found = true;
+                        if (std::holds_alternative<std::nullptr_t>(val)) {
+                            all_present_and_non_null = false;
+                        } else {
+                            unique_tuple.emplace_back(col, val);
+                        }
+                        break;
+                    }
+                }
+                if (!found) {
+                    all_present_and_non_null = false;
+                    break;
+                }
+            }
+            if (all_present_and_non_null && !unique_tuple.empty()) {
+                return deterministic_upsert_global_id(scope_key, table_name, unique_tuple);
+            }
+        }
+        return generate_global_id();
+    }
 
 protected:
     // Initialize synchronizer if configured
@@ -7106,8 +7656,16 @@ private:
             return;
         }
 
+        // Retire any Epoch 9 predecessor writer capability guards BEFORE running
+        // Epoch 10 migration DML inside this transaction.
+        detail::drop_predecessor_sync_storage_guards(*db_);
+
         // First create sync control table
         ensure_sync_control_table();
+
+        // Create Sync v2 metadata tables (_lattice_scopes, _lattice_hlc_meta,
+        // _lattice_sync_outbox_v2) so they are present before guards install.
+        ensure_sync_v2_tables();
 
         // Create meta table for schema versioning
         ensure_lattice_meta_table();
@@ -7218,7 +7776,7 @@ private:
         // the whole table on EVERY open (and the rebuild drops the shadow that
         // Phase 8 then re-adds — an endless rebuild cycle across binaries).
         for (const auto& [col, type] : existing) {
-            if (is_machinery_column(col)) continue;
+            if (col == "scopeKey" || is_machinery_column(col)) continue;
             if (model_cols.find(col) == model_cols.end()) {
                 changes.removed_columns.push_back(col);
             }
@@ -7256,8 +7814,7 @@ private:
     }
 
     void create_model_table(const model_schema& schema) {
-        // Create table with SQL-generated UUID default for globalId
-        // This matches Lattice.swift's table creation
+        // Create table with SQL-generated UUID default for globalId and Epoch 10 scopeKey
         std::ostringstream sql;
         sql << "CREATE TABLE IF NOT EXISTS " << schema.table_name << "(";
         sql << "id INTEGER PRIMARY KEY AUTOINCREMENT, ";
@@ -7268,14 +7825,15 @@ private:
                "substr('89AB', 1 + (abs(random()) % 4), 1) || "
                "substr(lower(hex(randomblob(2))),2) || '-' || "
                "lower(hex(randomblob(6)))"
-               ")";
+               "), ";
+        sql << "scopeKey TEXT NOT NULL DEFAULT 'default'";
 
         // Collect column names and types for triggers
         const auto columns = model_audit_columns(schema);
 
         for (const auto& prop : schema.properties) {
-            // Skip list properties - they use separate tables (link_list, geo_bounds_list)
-            if (prop.kind == property_kind::list) {
+            // Skip list properties (separate tables) and reserved system columns
+            if (prop.kind == property_kind::list || prop.name == "scopeKey") {
                 continue;
             }
             if (prop.is_geo_bounds) {
@@ -7300,9 +7858,11 @@ private:
         sql << ")";
         db_->execute(sql.str());
 
-        // Create audit triggers for sync/observation — with the schema's
-        // no_history set, and the marker ensure_audit_triggers compares on
-        // later opens (a fresh table took this path, not recreate_…).
+        // Scope index for O(log N) scoped queries & evictions
+        db_->execute("CREATE INDEX IF NOT EXISTS idx_" + schema.table_name +
+                     "_scopeKey ON " + schema.table_name + "(scopeKey)");
+
+        // Create audit triggers for sync/observation — respecting LocalHistoryMode
         std::set<std::string> no_history;
         for (const auto& prop : schema.properties) {
             if (prop.kind == property_kind::primitive && !prop.is_geo_bounds && prop.no_history) {
@@ -7312,7 +7872,7 @@ private:
         create_model_table_triggers(schema.table_name, columns, no_history);
         ensure_lattice_meta_table();
         db_->execute("INSERT OR REPLACE INTO _lattice_meta(key, value) VALUES(?, ?)",
-                     {"trigger_flags:" + schema.table_name, no_history_marker(schema)});
+                     {"trigger_flags:" + schema.table_name, trigger_flags_marker_(schema)});
 
         // Create R*Tree tables for geo_bounds properties
         for (const auto& prop : schema.properties) {
@@ -7363,6 +7923,27 @@ public:
     ///
     /// If duplicate data predates the constraint, deduplicate first (keep the
     /// newest row per unique value) — same recovery the bridge pass performs.
+    /// Returns true if an existing SQLite index `idx_name` already has the exact
+    /// column list `expected_cols` in order (used during Epoch 9 -> 10 to upgrade
+    /// legacy unscoped `UNIQUE(<cols>)` indexes to `UNIQUE(scopeKey, <cols>)`).
+    bool unique_index_matches_columns(const std::string& idx_name,
+                                      const std::vector<std::string>& expected_cols) const {
+        auto exists = db_->query(
+            "SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name=? LIMIT 1",
+            {idx_name});
+        if (exists.empty()) return false;
+        auto info = db_->query("PRAGMA main.index_info(" + history_quote_identifier_(idx_name) + ")");
+        if (info.size() != expected_cols.size()) return false;
+        for (size_t k = 0; k < expected_cols.size(); ++k) {
+            auto it = info[k].find("name");
+            if (it == info[k].end() || !std::holds_alternative<std::string>(it->second) ||
+                std::get<std::string>(it->second) != expected_cols[k]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void ensure_unique_property_indexes(const model_schema& schema) {
         size_t ordinal = 0;
         for (const auto& prop : schema.properties) {
@@ -7373,19 +7954,30 @@ public:
             }
             const std::string idx_name =
                 "unique_" + schema.table_name + "_" + std::to_string(i);
+            const std::vector<std::string> expected_cols =
+                (prop.name == "scopeKey")
+                    ? std::vector<std::string>{"scopeKey"}
+                    : std::vector<std::string>{"scopeKey", prop.name};
+            if (unique_index_matches_columns(idx_name, expected_cols)) {
+                continue;
+            }
+            // Drop any legacy Epoch 9 unscoped index before recreating as UNIQUE(scopeKey, <col>).
+            db_->execute("DROP INDEX IF EXISTS " + history_quote_identifier_(idx_name));
+            const std::string col_list =
+                (prop.name == "scopeKey") ? std::string("scopeKey") : ("scopeKey, " + prop.name);
             const std::string sql =
                 "CREATE UNIQUE INDEX IF NOT EXISTS " + idx_name +
-                " ON " + schema.table_name + "(" + prop.name + ")";
+                " ON " + schema.table_name + "(" + col_list + ")";
             try {
                 db_->execute(sql);
             } catch (...) {
-                // Duplicate data exists — deduplicate (keep newest row per value).
+                // Duplicate data exists — deduplicate (keep newest row per scoped group).
                 LOG_WARN("lattice_db", "Deduplicating %s for unique constraint on (%s)",
-                         schema.table_name.c_str(), prop.name.c_str());
+                         schema.table_name.c_str(), col_list.c_str());
                 db_->execute(
                     "DELETE FROM " + schema.table_name + " WHERE id NOT IN ("
                     "SELECT MAX(id) FROM " + schema.table_name +
-                    " GROUP BY " + prop.name + ")");
+                    " GROUP BY " + col_list + ")");
                 db_->execute(sql);
             }
         }
@@ -7407,9 +7999,10 @@ private:
         std::unordered_map<std::string, std::string> model_cols;
         model_cols["id"] = "INTEGER";
         model_cols["globalId"] = "TEXT";
+        model_cols["scopeKey"] = "TEXT";
         for (const auto& prop : schema.properties) {
             // Skip list properties - they use separate tables (link_list, geo_bounds_list)
-            if (prop.kind == property_kind::list) {
+            if (prop.kind == property_kind::list || prop.name == "scopeKey") {
                 continue;
             }
             if (prop.is_geo_bounds) {
@@ -7421,6 +8014,16 @@ private:
                 model_cols[prop.name] = sql_type_string(prop.type);
             }
         }
+
+        // Epoch 9 -> 10: add system column `scopeKey TEXT NOT NULL DEFAULT 'default'`
+        // and its index to any pre-Epoch-10 table before computing user deltas.
+        if (existing.find("scopeKey") == existing.end()) {
+            db_->execute("ALTER TABLE " + schema.table_name +
+                         " ADD COLUMN scopeKey TEXT NOT NULL DEFAULT 'default'");
+            existing["scopeKey"] = "TEXT";
+        }
+        db_->execute("CREATE INDEX IF NOT EXISTS idx_" + schema.table_name +
+                     "_scopeKey ON " + schema.table_name + "(scopeKey)");
 
         // Find added, removed, and changed columns
         std::vector<std::string> added;
@@ -7476,7 +8079,7 @@ private:
         bool columns_added = false;
         bool geo_bounds_added = false;
         for (const auto& col : added) {
-            if (col == "id" || col == "globalId") continue;  // Built-in columns
+            if (col == "id" || col == "globalId" || col == "scopeKey") continue;  // Built-in columns
 
             // Check if this is a geo_bounds column (ends with _minLat, _maxLat, etc.)
             bool is_geo_col = false;
@@ -7543,7 +8146,57 @@ private:
         }
     }
 
+    bool audit_triggers_stale_for_mode_(
+        const std::string& table_name,
+        const std::vector<std::pair<std::string, column_type>>& columns) {
+        if (config_.local_history.mode == local_history_mode::none) {
+            const auto rows = db_->query(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name IN (?,?,?) LIMIT 1",
+                {"Audit" + table_name + "Insert", "AuditLog_Update_" + table_name,
+                 "Audit" + table_name + "Delete"});
+            return !rows.empty();
+        }
+        if (columns.empty()) return false;
+        const auto rows = db_->query(
+            "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name IN (?,?,?)",
+            {"Audit" + table_name + "Insert", "AuditLog_Update_" + table_name,
+             "Audit" + table_name + "Delete"});
+        if (rows.size() != 3) return true;
+        const bool header_only = (config_.local_history.mode == local_history_mode::bounded_header_ring);
+        for (const auto& row : rows) {
+            const auto* name = std::get_if<std::string>(&row.at("name"));
+            const auto* sql = std::get_if<std::string>(&row.at("sql"));
+            if (!name || !sql) return true;
+            if (sql->find("sync_disabled") == std::string::npos) return true;
+            const bool is_header_trigger = (sql->find("json_object(") == std::string::npos);
+            if (is_header_trigger != header_only) return true;
+            if (header_only) {
+                if (*name == "AuditLog_Update_" + table_name) {
+                    const auto body = sql->find(" BEGIN");
+                    for (const auto& column_info : columns) {
+                        const auto& column = column_info.first;
+                        const auto changed = "OLD." + column + " IS NOT NEW." + column;
+                        if (body == std::string::npos ||
+                            sql->substr(0, body).find(changed) == std::string::npos ||
+                            sql->find("CASE WHEN " + changed + " THEN '" + column + "' ELSE NULL END") == std::string::npos) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if (header_only) return false;
+        return audit_real_precision_stale(table_name, columns) ||
+               audit_column_coverage_stale(table_name, columns);
+    }
+
     void ensure_audit_triggers(const model_schema& schema) {
+        if (config_.local_history.mode == local_history_mode::none) {
+            drop_model_table_triggers(schema.table_name);
+            db_->execute("INSERT OR REPLACE INTO _lattice_meta(key, value) VALUES(?, ?)",
+                         {"trigger_flags:" + schema.table_name, trigger_flags_marker_(schema)});
+            return;
+        }
         // Presence + INTEGRITY check. A real audit trigger always gates on
         // sync_disabled(); if the insert trigger is missing OR its body lacks
         // that gate — e.g. a hand-installed `WHEN (0)` stub squatting the
@@ -7572,18 +8225,17 @@ private:
                           schema.table_name.c_str());
             }
         }
-        // A flag-only schema change (a column gaining/losing no_history) adds
-        // no column, so the migration path lands here with nothing else to
-        // do — the marker comparison is what rebuilds the UPDATE trigger.
+        // A flag-only schema change (a column gaining/losing no_history or a
+        // LocalHistoryMode switch) adds no column, so the migration path lands
+        // here — the marker comparison is what rebuilds the triggers.
         if (healthy && audit_trigger_flags_stale(schema)) {
-            LOG_INFO("lattice_db", "audit triggers for '%s' predate its no_history flags — recreating",
+            LOG_INFO("lattice_db", "audit triggers for '%s' predate its trigger flags — recreating",
                      schema.table_name.c_str());
             healthy = false;
         }
         if (healthy) {
             const auto columns = model_audit_columns(schema);
-            healthy = !audit_real_precision_stale(schema.table_name, columns) &&
-                      !audit_column_coverage_stale(schema.table_name, columns);
+            healthy = !audit_triggers_stale_for_mode_(schema.table_name, columns);
         }
         if (!healthy) {
             recreate_model_table_triggers(schema);
@@ -7653,15 +8305,13 @@ private:
 
         // Create new triggers with all columns
         create_model_table_triggers(schema.table_name, columns, no_history);
-        // Remember which columns the installed triggers treat as no-history,
-        // so ensure_audit_triggers can tell "this store's triggers predate
-        // the flag" from "already current" without parsing trigger SQL.
+        // Remember which columns + LocalHistoryMode the installed triggers reflect,
+        // so ensure_audit_triggers can tell stale triggers from current ones.
         db_->execute("INSERT OR REPLACE INTO _lattice_meta(key, value) VALUES(?, ?)",
-                     {"trigger_flags:" + schema.table_name, no_history_marker(schema)});
+                     {"trigger_flags:" + schema.table_name, trigger_flags_marker_(schema)});
     }
 
-    /// Sorted, comma-joined no_history column list — the value stored under
-    /// `_lattice_meta['trigger_flags:<table>']`. Empty when none.
+    /// Sorted, comma-joined no_history column list. Empty when none.
     static std::string no_history_marker(const model_schema& schema) {
         std::set<std::string> names;
         for (const auto& prop : schema.properties) {
@@ -7674,12 +8324,23 @@ private:
         return out;
     }
 
-    /// The installed triggers' no_history set differs from the schema's.
-    /// A store without the marker is "current" only when the schema has no
-    /// no_history columns — so stores that never used the flag do nothing,
-    /// and a model that GAINS the flag gets its triggers rebuilt once.
+    /// Trigger flags marker combining `no_history` columns and `local_history` mode.
+    /// In `full_audit_log` mode this matches the legacy `no_history_marker(schema)`
+    /// verbatim so existing stores with `full_audit_log` don't needlessly rebuild.
+    std::string trigger_flags_marker_(const model_schema& schema) const {
+        std::string base = no_history_marker(schema);
+        if (config_.local_history.mode == local_history_mode::full_audit_log) {
+            return base;
+        }
+        if (config_.local_history.mode == local_history_mode::none) {
+            return "mode:none;" + base;
+        }
+        return "mode:ring:" + std::to_string(config_.local_history.max_rows) + ";" + base;
+    }
+
+    /// The installed triggers' flags differ from the schema's + LocalHistoryMode.
     bool audit_trigger_flags_stale(const model_schema& schema) {
-        const std::string want = no_history_marker(schema);
+        const std::string want = trigger_flags_marker_(schema);
         std::string have;
         try {
             auto rows = db_->query("SELECT value FROM _lattice_meta WHERE key = ?",
@@ -7743,12 +8404,14 @@ private:
 
         dest_cols.push_back("id");
         dest_cols.push_back("globalId");
+        dest_cols.push_back("scopeKey");
         src_exprs.push_back("id");
         src_exprs.push_back("globalId");
+        src_exprs.push_back(existing.find("scopeKey") != existing.end() ? "scopeKey" : "'default'");
 
         for (const auto& prop : schema.properties) {
-            // Skip list properties - they use separate tables (link_list, geo_bounds_list)
-            if (prop.kind == property_kind::list) {
+            // Skip list properties (separate tables) and reserved system columns
+            if (prop.kind == property_kind::list || prop.name == "scopeKey") {
                 continue;
             }
             if (prop.is_geo_bounds) {
@@ -7846,19 +8509,21 @@ private:
         // receive() on relay/downstream nodes that never write locally.
         for (const auto* schema : schema_registry::instance().all_schemas()) {
             for (const auto& prop : schema->properties) {
-                if (prop.kind == property_kind::virtual_list ||
-                    prop.kind == property_kind::virtual_link) {
+                if (prop.kind == property_kind::virtual_list) {
                     std::string table_name = "_" + schema->table_name + "_" + prop.name;
-                    ensure_virtual_link_table(table_name, schema->table_name);
+                    ensure_virtual_link_table(table_name, schema->table_name, /*is_list=*/true);
+                } else if (prop.kind == property_kind::virtual_link) {
+                    std::string table_name = "_" + schema->table_name + "_" + prop.name;
+                    ensure_virtual_link_table(table_name, schema->table_name, /*is_list=*/false);
                 } else if (prop.kind == property_kind::list && !prop.is_geo_bounds &&
                            !prop.target_table.empty()) {
                     std::string table_name = "_" + schema->table_name + "_" +
                                              prop.target_table + "_" + prop.name;
-                    ensure_link_table(table_name, schema->table_name, prop.target_table);
+                    ensure_link_table(table_name, schema->table_name, prop.target_table, /*is_list=*/true);
                 } else if (prop.kind == property_kind::link && !prop.target_table.empty()) {
                     std::string table_name = "_" + schema->table_name + "_" +
                                              prop.target_table + "_" + prop.name;
-                    ensure_link_table(table_name, schema->table_name, prop.target_table);
+                    ensure_link_table(table_name, schema->table_name, prop.target_table, /*is_list=*/false);
                 }
             }
         }
@@ -7942,6 +8607,78 @@ private:
         db_->execute(R"(
             CREATE INDEX IF NOT EXISTS idx_audit_log_change_lookup
                 ON AuditLog(tableName, rowId, operation)
+        )");
+
+        // Bounded header ring pruning trigger (Epoch 10 LocalHistoryMode).
+        // When `bounded_header_ring(max_rows)` is active, every AuditLog insert
+        // above `max_rows` trims `id <= NEW.id - max_rows` in O(log N) over the
+        // primary-key B-tree, holding AuditLog at <= max_rows (~640 KB at 8192
+        // header-only rows) while keeping `handle_cross_process_notification()`
+        // working unchanged.
+        if (config_.local_history.mode == local_history_mode::bounded_header_ring) {
+            const int64_t max_rows = config_.local_history.max_rows > 0
+                ? config_.local_history.max_rows
+                : local_history_config::kDefaultRingMaxRows;
+            const std::string expected_sql =
+                "CREATE TRIGGER _lattice_audit_header_ring_prune "
+                "AFTER INSERT ON AuditLog "
+                "WHEN NEW.id > " + std::to_string(max_rows) + " "
+                "BEGIN "
+                "DELETE FROM AuditLog WHERE id <= NEW.id - " + std::to_string(max_rows) + "; "
+                "END";
+            auto existing = db_->query(
+                "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name='_lattice_audit_header_ring_prune'");
+            bool matches = existing.size() == 1 &&
+                           std::holds_alternative<std::string>(existing[0].at("sql")) &&
+                           std::get<std::string>(existing[0].at("sql")) == expected_sql;
+            if (!matches) {
+                db_->execute("DROP TRIGGER IF EXISTS _lattice_audit_header_ring_prune");
+                db_->execute(expected_sql);
+            }
+            // Trim any pre-existing rows exceeding the configured ring window.
+            db_->execute(
+                "DELETE FROM AuditLog WHERE id <= (SELECT COALESCE(MAX(id), 0) FROM AuditLog) - ?",
+                {max_rows});
+        } else {
+            db_->execute("DROP TRIGGER IF EXISTS _lattice_audit_header_ring_prune");
+        }
+    }
+
+    void ensure_sync_v2_tables() {
+        db_->execute(R"(
+            CREATE TABLE IF NOT EXISTS _lattice_scopes (
+                scope_key TEXT PRIMARY KEY,
+                watermark_seq INTEGER NOT NULL DEFAULT 0,
+                state INTEGER NOT NULL DEFAULT 0,
+                last_accessed_at REAL NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0
+            )
+        )");
+        db_->execute(R"(
+            CREATE INDEX IF NOT EXISTS idx_lattice_scopes_lru
+                ON _lattice_scopes(pinned, last_accessed_at)
+        )");
+        db_->execute(R"(
+            CREATE TABLE IF NOT EXISTS _lattice_hlc_meta (
+                table_name TEXT NOT NULL,
+                global_id BLOB NOT NULL,
+                deleted_hlc INTEGER NOT NULL DEFAULT 0,
+                col_hlcs BLOB NOT NULL,
+                PRIMARY KEY (table_name, global_id)
+            ) WITHOUT ROWID
+        )");
+        db_->execute(R"(
+            CREATE TABLE IF NOT EXISTS _lattice_sync_outbox_v2 (
+                tx_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope_key TEXT NOT NULL,
+                hlc INTEGER NOT NULL,
+                instructions_blob BLOB NOT NULL,
+                in_flight INTEGER NOT NULL DEFAULT 0
+            )
+        )");
+        db_->execute(R"(
+            CREATE INDEX IF NOT EXISTS idx_sync_outbox_v2_inflight
+                ON _lattice_sync_outbox_v2(in_flight, tx_id)
         )");
     }
 
@@ -8195,7 +8932,14 @@ protected:
     /// Epoch 9: joins those receipts with released v7 FIFO/nullable-provenance
     /// obligations. Canonical migration and per-table capability guards commit
     /// together; pre-cutover writer handles cannot mutate guarded tables.
-    static constexpr int kLatticeSchemaFormatEpoch = 9;
+    /// Epoch 10: scoped storage (`scopeKey` system column + indexes across
+    /// model/link/union/geo-list tables), scoped `@Unique(scopeKey, ...)` +
+    /// deterministic UUIDv5 upsert seeds, ordered `LinkList.ord` (`COLLATE "C"`)
+    /// with Epoch 9->10 backfill, Sync v2 metadata tables (`_lattice_scopes`,
+    /// `_lattice_hlc_meta`, `_lattice_sync_outbox_v2`), `LocalHistoryMode`
+    /// (`none` / `bounded_header_ring` / `full_audit_log`), and `_lattice_writer_v10_*`
+    /// capability guards.
+    static constexpr int kLatticeSchemaFormatEpoch = 10;
 
     // Trigger-only revision: force normal owner activation for existing stores
     // without changing the epoch-9 storage writer capability or table format.
@@ -8260,7 +9004,11 @@ protected:
         std::ostringstream out;
         out << "epoch:" << kLatticeSchemaFormatEpoch << '\n'
             << "audit_real_precision:" << kAuditRealPrecisionTemplateVersion << '\n'
-            << "target_schema_version:" << config_.target_schema_version << '\n';
+            << "target_schema_version:" << config_.target_schema_version << '\n'
+            << "local_history_mode:" << static_cast<int>(config_.local_history.mode) << '\n';
+        if (config_.local_history.mode == local_history_mode::bounded_header_ring) {
+            out << "local_history_max_rows:" << config_.local_history.max_rows << '\n';
+        }
         auto schemas = schema_registry::instance().all_schemas();
         std::sort(schemas.begin(), schemas.end(),
                   [](const model_schema* a, const model_schema* b) {
@@ -8528,8 +9276,15 @@ protected:
     void create_model_table_triggers(const std::string& table_name,
                                       const std::vector<std::pair<std::string, column_type>>& columns,
                                       const std::set<std::string>& no_history = {}) {
+        // LocalHistoryMode::none suppresses all AuditLog trigger generation.
+        if (config_.local_history.mode == local_history_mode::none) {
+            drop_model_table_triggers(table_name);
+            return;
+        }
         // Skip if no columns to track
         if (columns.empty()) return;
+
+        const bool header_only = (config_.local_history.mode == local_history_mode::bounded_header_ring);
 
         // Preserve BLOB encoding and exact finite REAL values in audit JSON.
         auto value_expr = [](const std::string& prefix, const std::string& col, column_type type) {
@@ -8556,17 +9311,19 @@ protected:
                 json_names += ",";
             }
             update_when_clause += "OLD." + col + " IS NOT NEW." + col;
-            // For UPDATE: only include changed fields (simple values like Swift's format).
-            // A no_history column records THAT it changed (it still gates the
-            // trigger and appears in changedFieldsNames) but never its value:
-            // a streamed column rewritten ~10×/s otherwise copies its whole,
-            // growing body into every audit row (a 325 KB think block left
-            // 1.5 GB of history). Sync late-binds the live value at upload.
-            if (no_history.count(col)) {
-                json_fields += "'" + col + "', NULL";
-            } else {
-                json_fields += "'" + col + "', "
-                    "CASE WHEN OLD." + col + " IS NOT NEW." + col + " THEN " + value_expr("NEW", col, type) + " ELSE NULL END";
+            if (!header_only) {
+                // For UPDATE: only include changed fields (simple values like Swift's format).
+                // A no_history column records THAT it changed (it still gates the
+                // trigger and appears in changedFieldsNames) but never its value:
+                // a streamed column rewritten ~10×/s otherwise copies its whole,
+                // growing body into every audit row (a 325 KB think block left
+                // 1.5 GB of history). Sync late-binds the live value at upload.
+                if (no_history.count(col)) {
+                    json_fields += "'" + col + "', NULL";
+                } else {
+                    json_fields += "'" + col + "', "
+                        "CASE WHEN OLD." + col + " IS NOT NEW." + col + " THEN " + value_expr("NEW", col, type) + " ELSE NULL END";
+                }
             }
             json_names += "CASE WHEN OLD." + col + " IS NOT NEW." + col + " THEN '" + col + "' ELSE NULL END";
         }
@@ -8580,7 +9337,9 @@ protected:
                 insert_json_fields += ",";
                 insert_json_names += ",";
             }
-            insert_json_fields += "'" + col + "', " + value_expr("NEW", col, type);
+            if (!header_only) {
+                insert_json_fields += "'" + col + "', " + value_expr("NEW", col, type);
+            }
             insert_json_names += "'" + col + "'";
         }
 
@@ -8593,9 +9352,15 @@ protected:
                 delete_json_fields += ",";
                 delete_json_names += ",";
             }
-            delete_json_fields += "'" + col + "', " + value_expr("OLD", col, type);
+            if (!header_only) {
+                delete_json_fields += "'" + col + "', " + value_expr("OLD", col, type);
+            }
             delete_json_names += "'" + col + "'";
         }
+
+        const std::string update_payload = header_only ? "'{}'" : ("json_object(" + json_fields + ")");
+        const std::string insert_payload = header_only ? "'{}'" : ("json_object(" + insert_json_fields + ")");
+        const std::string delete_payload = header_only ? "'{}'" : ("json_object(" + delete_json_fields + ")");
 
         // UPDATE trigger
         std::string update_trigger = "CREATE TRIGGER IF NOT EXISTS AuditLog_Update_" + table_name +
@@ -8608,7 +9373,7 @@ protected:
             "       'UPDATE',"
             "       OLD.id,"
             "       OLD.globalId,"
-            "       json_object(" + json_fields + "),"
+            "       " + update_payload + ","
             "       json_array(" + json_names + "),"
             "       unixepoch('subsec')"
             "   );"
@@ -8626,7 +9391,7 @@ protected:
             "       'INSERT',"
             "       NEW.id,"
             "       NEW.globalId,"
-            "       json_object(" + insert_json_fields + "),"
+            "       " + insert_payload + ","
             "       json_array(" + insert_json_names + "),"
             "       unixepoch('subsec')"
             "   );"
@@ -8644,7 +9409,7 @@ protected:
             "       'DELETE',"
             "       OLD.id,"
             "       OLD.globalId,"
-            "       json_object(" + delete_json_fields + "),"
+            "       " + delete_payload + ","
             "       json_array(" + delete_json_names + "),"
             "       unixepoch('subsec')"
             "   );"
@@ -8653,6 +9418,28 @@ protected:
     }
 
     void create_link_table_triggers(const std::string& link_table_name) {
+        if (config_.local_history.mode == local_history_mode::none) {
+            db_->execute("DROP TRIGGER IF EXISTS Audit" + link_table_name + "Insert");
+            db_->execute("DROP TRIGGER IF EXISTS Audit" + link_table_name + "Delete");
+            return;
+        }
+        const bool header_only = (config_.local_history.mode == local_history_mode::bounded_header_ring);
+        {
+            auto existing = db_->query(
+                "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?",
+                {"Audit" + link_table_name + "Insert"});
+            if (!existing.empty()) {
+                const auto* sql_ptr = std::get_if<std::string>(&existing[0].at("sql"));
+                const bool is_header = sql_ptr && sql_ptr->find("json_object(") == std::string::npos;
+                if (is_header != header_only) {
+                    db_->execute("DROP TRIGGER IF EXISTS Audit" + link_table_name + "Insert");
+                    db_->execute("DROP TRIGGER IF EXISTS Audit" + link_table_name + "Delete");
+                }
+            }
+        }
+        const std::string ins_payload = header_only ? "'{}'" : "json_object('lhs', NEW.lhs, 'rhs', NEW.rhs)";
+        const std::string del_payload = header_only ? "'{}'" : "json_object('lhs', OLD.lhs, 'rhs', OLD.rhs)";
+
         // INSERT trigger for link table
         std::string insert_trigger = "CREATE TRIGGER IF NOT EXISTS Audit" + link_table_name + "Insert"
             " AFTER INSERT ON " + link_table_name +
@@ -8664,7 +9451,7 @@ protected:
             "       'INSERT',"
             "       0,"
             "       NEW.globalId,"
-            "       json_object('lhs', NEW.lhs, 'rhs', NEW.rhs),"
+            "       " + ins_payload + ","
             "       json_array('lhs', 'rhs'),"
             "       unixepoch('subsec')"
             "   );"
@@ -8682,7 +9469,7 @@ protected:
             "       'DELETE',"
             "       0,"
             "       OLD.globalId,"
-            "       json_object('lhs', OLD.lhs, 'rhs', OLD.rhs),"
+            "       " + del_payload + ","
             "       json_array('lhs', 'rhs'),"
             "       unixepoch('subsec')"
             "   );"
@@ -8691,6 +9478,28 @@ protected:
     }
 
     void create_virtual_link_table_triggers(const std::string& link_table_name) {
+        if (config_.local_history.mode == local_history_mode::none) {
+            db_->execute("DROP TRIGGER IF EXISTS Audit" + link_table_name + "Insert");
+            db_->execute("DROP TRIGGER IF EXISTS Audit" + link_table_name + "Delete");
+            return;
+        }
+        const bool header_only = (config_.local_history.mode == local_history_mode::bounded_header_ring);
+        {
+            auto existing = db_->query(
+                "SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?",
+                {"Audit" + link_table_name + "Insert"});
+            if (!existing.empty()) {
+                const auto* sql_ptr = std::get_if<std::string>(&existing[0].at("sql"));
+                const bool is_header = sql_ptr && sql_ptr->find("json_object(") == std::string::npos;
+                if (is_header != header_only) {
+                    db_->execute("DROP TRIGGER IF EXISTS Audit" + link_table_name + "Insert");
+                    db_->execute("DROP TRIGGER IF EXISTS Audit" + link_table_name + "Delete");
+                }
+            }
+        }
+        const std::string ins_payload = header_only ? "'{}'" : "json_object('lhs', NEW.lhs, 'rhs', NEW.rhs, 'rhs_type', NEW.rhs_type)";
+        const std::string del_payload = header_only ? "'{}'" : "json_object('lhs', OLD.lhs, 'rhs', OLD.rhs, 'rhs_type', OLD.rhs_type)";
+
         // INSERT trigger for virtual link table (includes rhs_type)
         std::string insert_trigger = "CREATE TRIGGER IF NOT EXISTS Audit" + link_table_name + "Insert"
             " AFTER INSERT ON " + link_table_name +
@@ -8702,7 +9511,7 @@ protected:
             "       'INSERT',"
             "       0,"
             "       NEW.globalId,"
-            "       json_object('lhs', NEW.lhs, 'rhs', NEW.rhs, 'rhs_type', NEW.rhs_type),"
+            "       " + ins_payload + ","
             "       json_array('lhs', 'rhs', 'rhs_type'),"
             "       unixepoch('subsec')"
             "   );"
@@ -8720,7 +9529,7 @@ protected:
             "       'DELETE',"
             "       0,"
             "       OLD.globalId,"
-            "       json_object('lhs', OLD.lhs, 'rhs', OLD.rhs, 'rhs_type', OLD.rhs_type),"
+            "       " + del_payload + ","
             "       json_array('lhs', 'rhs', 'rhs_type'),"
             "       unixepoch('subsec')"
             "   );"
@@ -8806,6 +9615,13 @@ protected:
             obj.global_id_ = std::get<std::string>(gid_it->second);
         }
 
+        auto scope_it = row.find("scopeKey");
+        if (scope_it != row.end() && std::holds_alternative<std::string>(scope_it->second)) {
+            obj.scope_key_ = std::get<std::string>(scope_it->second);
+        } else {
+            obj.scope_key_ = kDefaultScopeKey;
+        }
+
         obj.db_ = db_.get();
         obj.lattice_ = this;
 
@@ -8841,6 +9657,371 @@ protected:
 };
 
 // ============================================================================
+// scoped_lattice_view — Scope-isolated view over a shared lattice_db (Epoch 10)
+//
+// Auto-stamps `scopeKey` on writes (`add`, `add_bulk`, `add_bulk_with_schema`)
+// and auto-filters reads (`objects`, `query`, `query_rows`, `count`,
+// `fts5_query`, `fts5_search`, `knn_query`, `rtree_query`, `delete_where`,
+// and `add_table_observer`) to rows belonging to `scope_key_`.
+// ============================================================================
+
+class scoped_lattice_view {
+public:
+    scoped_lattice_view(lattice_db& db, std::string scope_key)
+        : db_(&db), scope_key_(std::move(scope_key)) {
+        if (scope_key_.empty()) {
+            throw std::invalid_argument("scoped_lattice_view requires a non-empty scopeKey");
+        }
+    }
+
+    const std::string& scope_key() const noexcept { return scope_key_; }
+    lattice_db& parent() noexcept { return *db_; }
+    const lattice_db& parent() const noexcept { return *db_; }
+
+    /// Record scope access timestamp in `_lattice_scopes` for LRU management.
+    void touch_scope() { db_->touch_scope(scope_key_); }
+
+    /// Outbox-suppressed local eviction of all rows belonging to this scope.
+    evict_scope_result evict() { return db_->evict_scope(scope_key_); }
+
+    /// Add an unmanaged model object stamped with this view's `scopeKey`.
+    template<typename T>
+    managed<std::decay_t<T>> add(T&& obj) {
+        using U = std::decay_t<T>;
+        return db_->add(std::forward<T>(obj), managed<U>::schema(), {}, "", scope_key_);
+    }
+
+    /// Add an unmanaged object with explicit schema and optional `@Unique` upsert
+    /// conflict columns (automatically scoped to `(scopeKey, <cols...>)` with
+    /// deterministic UUIDv5 seeds when `scope_key_ != "default"`).
+    template<typename T>
+    managed<std::decay_t<T>> add(T&& obj, const model_schema& schema,
+                                  const std::vector<std::string>& conflict_columns = {},
+                                  const std::string& preserved_global_id = "") {
+        return db_->add(std::forward<T>(obj), schema, conflict_columns, preserved_global_id, scope_key_);
+    }
+
+    /// Bulk-add objects stamped with this view's `scopeKey`.
+    template<typename T>
+    std::vector<managed<std::decay_t<T>>> add_bulk(std::vector<T>&& objects) {
+        using U = std::decay_t<T>;
+        return db_->add_bulk_with_schema(std::move(objects), managed<U>::schema(), {}, scope_key_);
+    }
+
+    /// Bulk-add objects with explicit schema and optional conflict columns.
+    template<typename T>
+    std::vector<managed<std::decay_t<T>>> add_bulk_with_schema(
+        std::vector<T>&& objects, const model_schema& schema,
+        const std::vector<std::string>& conflict_columns = {}) {
+        return db_->add_bulk_with_schema(std::move(objects), schema, conflict_columns, scope_key_);
+    }
+
+    /// Return a scoped `results<T>` filtered to this view's `scopeKey`.
+    /// Chained `.where()`, `.sort()`, `.limit()`, `.offset()`, and `.observe()`
+    /// all remain pinned to `scope_key_`.
+    template<typename T>
+    results<T> objects() {
+        const auto& schema = managed<T>::schema();
+        return results<T>(db_, schema.table_name, "", "", 0, 0, scope_key_);
+    }
+
+    /// Return a scoped `query<T>` builder pinned to `scope_key_` (including
+    /// R*Tree `.within_bbox(...)` queries and `.where(...)` predicates).
+    template<typename T>
+    lattice::query<T> query() {
+        return lattice::query<T>(*db_, scope_key_);
+    }
+
+    /// Raw SQL row query against `table_name` automatically filtered by `scopeKey = ?`.
+    std::vector<database::row_t> query_rows(
+        const std::string& table_name,
+        const std::optional<std::string>& where_clause = std::nullopt,
+        const std::vector<column_value_t>& params = {},
+        const std::optional<std::string>& order_by = std::nullopt,
+        std::optional<size_t> limit = std::nullopt,
+        std::optional<size_t> offset = std::nullopt) {
+        std::string sql = "SELECT * FROM " + table_name + " WHERE scopeKey = ?";
+        std::vector<column_value_t> bound;
+        bound.reserve(params.size() + 1);
+        bound.push_back(scope_key_);
+        if (where_clause && !where_clause->empty()) {
+            sql += " AND (" + *where_clause + ")";
+            bound.insert(bound.end(), params.begin(), params.end());
+        }
+        if (order_by && !order_by->empty()) {
+            sql += " ORDER BY " + *order_by;
+        }
+        if (limit && *limit > 0) {
+            sql += " LIMIT " + std::to_string(*limit);
+            if (offset && *offset > 0) {
+                sql += " OFFSET " + std::to_string(*offset);
+            }
+        } else if (offset && *offset > 0) {
+            sql += " LIMIT -1 OFFSET " + std::to_string(*offset);
+        }
+        return db_->query_read(sql, bound);
+    }
+
+    /// Count rows of model type `T` within this scope.
+    template<typename T>
+    size_t count(const std::optional<std::string>& where_clause = std::nullopt,
+                 const std::vector<column_value_t>& params = {}) {
+        return count(managed<T>::schema().table_name, where_clause, params);
+    }
+
+    /// Count rows in `table_name` within this scope.
+    size_t count(const std::string& table_name,
+                 const std::optional<std::string>& where_clause = std::nullopt,
+                 const std::vector<column_value_t>& params = {},
+                 const std::optional<std::string>& group_by = std::nullopt,
+                 const std::optional<std::string>& distinct_by = std::nullopt) {
+        std::string scoped_where = "scopeKey = ?";
+        std::vector<column_value_t> bound;
+        bound.reserve(params.size() + 1);
+        bound.push_back(scope_key_);
+        if (where_clause && !where_clause->empty()) {
+            scoped_where += " AND (" + *where_clause + ")";
+            bound.insert(bound.end(), params.begin(), params.end());
+        }
+        return db_->count(table_name, scoped_where, group_by, distinct_by, bound);
+    }
+
+    /// Scoped full-text search (FTS5): returns only hits belonging to `scope_key_`.
+    std::vector<lattice_db::fts5_result> fts5_query(
+        const std::string& model_table,
+        const std::string& column_name,
+        const std::string& match_query,
+        int limit = 100,
+        const std::optional<std::string>& where_clause = std::nullopt,
+        const std::vector<column_value_t>& params = {}) {
+        std::string scoped_where = "m.scopeKey = ?";
+        std::vector<column_value_t> bound;
+        bound.reserve(params.size() + 1);
+        bound.push_back(scope_key_);
+        if (where_clause && !where_clause->empty()) {
+            scoped_where += " AND (" + *where_clause + ")";
+            bound.insert(bound.end(), params.begin(), params.end());
+        }
+        return db_->fts5_query(model_table, column_name, match_query, limit, scoped_where, bound);
+    }
+
+    /// Typed scoped FTS5 search returning hydrated `managed<T>` rows in rank order.
+    template<typename T>
+    std::vector<managed<T>> fts5_search(
+        const std::string& column_name,
+        const std::string& match_query,
+        int limit = 100,
+        const std::optional<std::string>& where_clause = std::nullopt,
+        const std::vector<column_value_t>& params = {}) {
+        const auto& schema = managed<T>::schema();
+        auto hits = fts5_query(schema.table_name, column_name, match_query, limit, where_clause, params);
+        std::vector<managed<T>> out;
+        out.reserve(hits.size());
+        for (const auto& hit : hits) {
+            auto found = db_->template find<T>(hit.row_id, schema.table_name);
+            if (found) out.push_back(std::move(*found));
+        }
+        return out;
+    }
+
+    /// Scoped vector KNN search (vec0): joins the model table and filters by `scopeKey = ?`.
+    std::vector<lattice_db::knn_result> knn_query(
+        const std::string& model_table,
+        const std::string& column_name,
+        const std::vector<uint8_t>& query_vector,
+        int k,
+        lattice_db::distance_metric metric = lattice_db::distance_metric::l2,
+        const std::optional<std::string>& where_clause = std::nullopt,
+        const std::vector<column_value_t>& params = {}) {
+        std::string scoped_where = model_table + ".scopeKey = ?";
+        std::vector<column_value_t> bound;
+        bound.reserve(params.size() + 1);
+        bound.push_back(scope_key_);
+        if (where_clause && !where_clause->empty()) {
+            scoped_where += " AND (" + *where_clause + ")";
+            bound.insert(bound.end(), params.begin(), params.end());
+        }
+        return db_->knn_query(model_table, column_name, query_vector, k, metric, scoped_where, bound);
+    }
+
+    /// Scoped spatial bounding-box query (R*Tree): supports both single `geo_bounds`
+    /// and `geo_bounds` list tables, filtered by `m.scopeKey = ?`.
+    std::vector<database::row_t> rtree_query(
+        const std::string& model_table,
+        const std::string& geo_column,
+        const geo_bounds& bbox,
+        const std::optional<std::string>& where_clause = std::nullopt,
+        const std::vector<column_value_t>& params = {}) {
+        std::string scoped_where = "m.scopeKey = ?";
+        std::vector<column_value_t> bound;
+        bound.reserve(params.size() + 1);
+        bound.push_back(scope_key_);
+        if (where_clause && !where_clause->empty()) {
+            scoped_where += " AND (" + *where_clause + ")";
+            bound.insert(bound.end(), params.begin(), params.end());
+        }
+        return db_->rtree_query(model_table, geo_column, bbox, scoped_where, bound);
+    }
+
+    /// Scoped `delete_where`: deletes ONLY rows in `scope_key_` matching `where_clause`.
+    bool delete_where(const std::string& table_name,
+                      const std::optional<std::string>& where_clause = std::nullopt,
+                      const std::vector<column_value_t>& params = {}) {
+        std::string scoped_where = "scopeKey = ?";
+        std::vector<column_value_t> bound;
+        bound.reserve(params.size() + 1);
+        bound.push_back(scope_key_);
+        if (where_clause && !where_clause->empty()) {
+            scoped_where += " AND (" + *where_clause + ")";
+            bound.insert(bound.end(), params.begin(), params.end());
+        }
+        return db_->delete_where(table_name, scoped_where, bound);
+    }
+
+    /// Register a table observer filtered strictly to `scope_key_`.
+    /// Tracks known row IDs / global IDs for this scope so INSERTs, UPDATEs,
+    /// DELETEs, cross-scope moves (`ScopeExit`/`ScopeEnter`), and `evict_scope`
+    /// deliver notifications ONLY for rows belonging to `scope_key_`, while
+    /// mutations in other scopes never invoke `callback`.
+    notification_token add_table_observer(
+        const std::string& table_name,
+        std::function<void(const std::vector<lattice_db::change_event>&)> callback) {
+        struct observer_state {
+            std::mutex mutex;
+            std::unordered_set<int64_t> known_row_ids;
+            std::unordered_set<std::string> known_global_ids;
+        };
+        auto state = std::make_shared<observer_state>();
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            try {
+                auto seed = db_->query_read(
+                    "SELECT id, globalId FROM \"" + table_name + "\" WHERE scopeKey = ?",
+                    {scope_key_});
+                for (const auto& row : seed) {
+                    auto id_it = row.find("id");
+                    if (id_it != row.end() && std::holds_alternative<int64_t>(id_it->second)) {
+                        state->known_row_ids.insert(std::get<int64_t>(id_it->second));
+                    }
+                    auto gid_it = row.find("globalId");
+                    if (gid_it != row.end() && std::holds_alternative<std::string>(gid_it->second)) {
+                        state->known_global_ids.insert(std::get<std::string>(gid_it->second));
+                    }
+                }
+            } catch (const db_error&) {
+                // Table may not exist yet; membership starts empty.
+            }
+        }
+
+        lattice_db* db_ptr = db_;
+        std::string target_scope = scope_key_;
+        auto id = db_ptr->add_table_observer(table_name,
+            [db_ptr, table_name, target_scope, state, cb = std::move(callback)](
+                const std::vector<lattice_db::change_event>& batch) {
+                std::vector<lattice_db::change_event> filtered;
+                filtered.reserve(batch.size());
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    for (const auto& ev : batch) {
+                        const auto& tbl = std::get<0>(ev);
+                        const auto& op = std::get<1>(ev);
+                        const int64_t row_id = std::get<2>(ev);
+                        const auto& gid = std::get<3>(ev);
+                        const auto& cfn = std::get<4>(ev);
+
+                        if (op == "DELETE") {
+                            bool belonged = false;
+                            if (row_id > 0 && state->known_row_ids.erase(row_id) > 0) {
+                                belonged = true;
+                            }
+                            if (!gid.empty() && state->known_global_ids.erase(gid) > 0) {
+                                belonged = true;
+                            }
+                            if (belonged) {
+                                filtered.push_back(ev);
+                            }
+                            continue;
+                        }
+
+                        // INSERT or UPDATE: inspect the row's current scopeKey
+                        std::optional<std::string> row_scope;
+                        int64_t resolved_row_id = row_id;
+                        std::string resolved_gid = gid;
+                        try {
+                            std::vector<database::row_t> probe;
+                            if (row_id > 0) {
+                                probe = db_ptr->query_read(
+                                    "SELECT id, globalId, scopeKey FROM \"" + tbl + "\" WHERE id = ? LIMIT 1",
+                                    {row_id});
+                            } else if (!gid.empty()) {
+                                probe = db_ptr->query_read(
+                                    "SELECT id, globalId, scopeKey FROM \"" + tbl + "\" WHERE globalId = ? LIMIT 1",
+                                    {gid});
+                            } else {
+                                // Broadcast internal-table parent UPDATE (row_id == 0, gid == ""):
+                                // deliver only if this scope currently holds at least one row.
+                                if (!state->known_row_ids.empty()) {
+                                    filtered.push_back(ev);
+                                }
+                                continue;
+                            }
+                            if (!probe.empty()) {
+                                auto sk_it = probe[0].find("scopeKey");
+                                if (sk_it != probe[0].end() && std::holds_alternative<std::string>(sk_it->second)) {
+                                    row_scope = std::get<std::string>(sk_it->second);
+                                }
+                                auto id_it = probe[0].find("id");
+                                if (id_it != probe[0].end() && std::holds_alternative<int64_t>(id_it->second)) {
+                                    resolved_row_id = std::get<int64_t>(id_it->second);
+                                }
+                                auto gid_it = probe[0].find("globalId");
+                                if (gid_it != probe[0].end() && std::holds_alternative<std::string>(gid_it->second)) {
+                                    resolved_gid = std::get<std::string>(gid_it->second);
+                                }
+                            }
+                        } catch (const db_error&) {
+                            continue;
+                        }
+
+                        if (row_scope && *row_scope == target_scope) {
+                            if (resolved_row_id > 0) state->known_row_ids.insert(resolved_row_id);
+                            if (!resolved_gid.empty()) state->known_global_ids.insert(resolved_gid);
+                            filtered.push_back(ev);
+                        } else {
+                            // Row moved out of this scope (ScopeExit) or was deleted after insert.
+                            bool was_known = false;
+                            if (resolved_row_id > 0 && state->known_row_ids.erase(resolved_row_id) > 0) {
+                                was_known = true;
+                            }
+                            if (!resolved_gid.empty() && state->known_global_ids.erase(resolved_gid) > 0) {
+                                was_known = true;
+                            }
+                            if (was_known && row_scope.has_value()) {
+                                filtered.emplace_back(tbl, std::string("DELETE"), resolved_row_id, resolved_gid, cfn);
+                            }
+                        }
+                    }
+                }
+                if (!filtered.empty()) {
+                    cb(filtered);
+                }
+            });
+
+        return notification_token([db_ptr, table_name, id] {
+            db_ptr->remove_table_observer(table_name, id);
+        });
+    }
+
+private:
+    lattice_db* db_;
+    std::string scope_key_;
+};
+
+inline scoped_lattice_view lattice_db::scoped(const std::string& scope_key) {
+    return scoped_lattice_view(*this, scope_key);
+}
+
+// ============================================================================
 // Query template implementations
 // ============================================================================
 
@@ -8850,6 +10031,7 @@ std::vector<managed<T>> query<T>::execute() {
     const std::string& table = schema.table_name;
 
     std::string sql;
+    std::vector<column_value_t> params;
 
     if (geo_bbox_) {
         // Check if this is a geo_bounds list (separate table) or single geo_bounds (inline columns)
@@ -8870,6 +10052,11 @@ std::vector<managed<T>> query<T>::execute() {
                   " AND r.maxLat >= " + std::to_string(geo_bbox_->min_lat) +
                   " AND r.minLon <= " + std::to_string(geo_bbox_->max_lon) +
                   " AND r.maxLon >= " + std::to_string(geo_bbox_->min_lon);
+            if (scope_key_) {
+                sql += " AND " + table + ".scopeKey = ? AND lt.scopeKey = ?";
+                params.push_back(*scope_key_);
+                params.push_back(*scope_key_);
+            }
         } else {
             // Single geo_bounds: join main table's R*Tree directly
             sql = "SELECT " + table + ".* FROM " + table +
@@ -8878,15 +10065,25 @@ std::vector<managed<T>> query<T>::execute() {
                   " AND r.maxLat >= " + std::to_string(geo_bbox_->min_lat) +
                   " AND r.minLon <= " + std::to_string(geo_bbox_->max_lon) +
                   " AND r.maxLon >= " + std::to_string(geo_bbox_->min_lon);
+            if (scope_key_) {
+                sql += " AND " + table + ".scopeKey = ?";
+                params.push_back(*scope_key_);
+            }
         }
 
-        // Add additional WHERE clause if present
+        // Add additional WHERE clause if present (parenthesized for safety)
         if (!where_clause_.empty()) {
-            sql += " AND " + where_clause_;
+            sql += " AND (" + where_clause_ + ")";
         }
     } else {
         sql = "SELECT * FROM " + table;
-        if (!where_clause_.empty()) {
+        if (scope_key_ && !where_clause_.empty()) {
+            sql += " WHERE scopeKey = ? AND (" + where_clause_ + ")";
+            params.push_back(*scope_key_);
+        } else if (scope_key_) {
+            sql += " WHERE scopeKey = ?";
+            params.push_back(*scope_key_);
+        } else if (!where_clause_.empty()) {
             sql += " WHERE " + where_clause_;
         }
     }
@@ -8902,7 +10099,7 @@ std::vector<managed<T>> query<T>::execute() {
     }
 
     // Use read connection for queries
-    auto rows = db_.query_read(sql);
+    auto rows = db_.query_read(sql, params);
     std::vector<managed<T>> items;
     items.reserve(rows.size());
 
@@ -8919,29 +10116,58 @@ size_t query<T>::count() {
     const std::string& table = schema.table_name;
 
     std::string sql;
+    std::vector<column_value_t> params;
 
     if (geo_bbox_) {
-        // Spatial query with R*Tree join
-        std::string rtree_table = "_" + table + "_" + geo_column_ + "_rtree";
-        sql = "SELECT COUNT(*) as cnt FROM " + table +
-              " JOIN " + rtree_table + " r ON " + table + ".id = r.id" +
-              " WHERE r.minLat <= " + std::to_string(geo_bbox_->max_lat) +
-              " AND r.maxLat >= " + std::to_string(geo_bbox_->min_lat) +
-              " AND r.minLon <= " + std::to_string(geo_bbox_->max_lon) +
-              " AND r.maxLon >= " + std::to_string(geo_bbox_->min_lon);
+        std::string list_table = "_" + table + "_" + geo_column_;
+        std::string list_rtree_table = list_table + "_rtree";
+        std::string single_rtree_table = "_" + table + "_" + geo_column_ + "_rtree";
+        bool is_list = db_.db().table_exists(list_table);
+
+        if (is_list) {
+            sql = "SELECT COUNT(DISTINCT " + table + ".id) as cnt FROM " + table +
+                  " JOIN " + list_table + " lt ON " + table + ".globalId = lt.parent_id" +
+                  " JOIN " + list_rtree_table + " r ON lt.id = r.id" +
+                  " WHERE r.minLat <= " + std::to_string(geo_bbox_->max_lat) +
+                  " AND r.maxLat >= " + std::to_string(geo_bbox_->min_lat) +
+                  " AND r.minLon <= " + std::to_string(geo_bbox_->max_lon) +
+                  " AND r.maxLon >= " + std::to_string(geo_bbox_->min_lon);
+            if (scope_key_) {
+                sql += " AND " + table + ".scopeKey = ? AND lt.scopeKey = ?";
+                params.push_back(*scope_key_);
+                params.push_back(*scope_key_);
+            }
+        } else {
+            sql = "SELECT COUNT(*) as cnt FROM " + table +
+                  " JOIN " + single_rtree_table + " r ON " + table + ".id = r.id" +
+                  " WHERE r.minLat <= " + std::to_string(geo_bbox_->max_lat) +
+                  " AND r.maxLat >= " + std::to_string(geo_bbox_->min_lat) +
+                  " AND r.minLon <= " + std::to_string(geo_bbox_->max_lon) +
+                  " AND r.maxLon >= " + std::to_string(geo_bbox_->min_lon);
+            if (scope_key_) {
+                sql += " AND " + table + ".scopeKey = ?";
+                params.push_back(*scope_key_);
+            }
+        }
 
         if (!where_clause_.empty()) {
-            sql += " AND " + where_clause_;
+            sql += " AND (" + where_clause_ + ")";
         }
     } else {
         sql = "SELECT COUNT(*) as cnt FROM " + table;
-        if (!where_clause_.empty()) {
+        if (scope_key_ && !where_clause_.empty()) {
+            sql += " WHERE scopeKey = ? AND (" + where_clause_ + ")";
+            params.push_back(*scope_key_);
+        } else if (scope_key_) {
+            sql += " WHERE scopeKey = ?";
+            params.push_back(*scope_key_);
+        } else if (!where_clause_.empty()) {
             sql += " WHERE " + where_clause_;
         }
     }
 
     // Use read connection for queries
-    auto rows = db_.query_read(sql);
+    auto rows = db_.query_read(sql, params);
     if (!rows.empty()) {
         auto it = rows[0].find("cnt");
         if (it != rows[0].end()) {
@@ -9007,15 +10233,16 @@ template<typename T>
 void managed<T*, std::enable_if_t<is_model<T>::value>>::set_link(const global_id_t& child_global_id) {
     if (!is_bound() || link_table_.empty()) return;
 
-    // Ensure link table exists
-    lattice->ensure_link_table(link_table_);
+    // Ensure link table exists (to-one link)
+    lattice->ensure_link_table(link_table_, table_name, get_target_table(), /*is_list=*/false);
 
     // Delete existing link first
     clear_link();
 
-    // Insert new link
-    std::string sql = "INSERT INTO " + link_table_ + " (lhs, rhs) VALUES (?, ?)";
-    db->execute(sql, {parent_global_id_, child_global_id});
+    // Insert new link with parent's scopeKey
+    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    std::string sql = "INSERT INTO " + link_table_ + " (lhs, rhs, scopeKey) VALUES (?, ?, ?)";
+    db->execute(sql, {parent_global_id_, child_global_id, effective_scope});
 }
 
 template<typename T>
@@ -9051,13 +10278,14 @@ void managed<T*, std::enable_if_t<is_model<T>::value>>::load_if_needed() const {
 template<typename T>
 managed<T*, std::enable_if_t<is_model<T>::value>>&
 managed<T*, std::enable_if_t<is_model<T>::value>>::operator=(const T& obj) {
-    // Create managed version from unmanaged struct and bind to DB
+    // Create managed version from unmanaged struct and bind to DB (inheriting parent's scopeKey)
+    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
     managed<T> m(obj);
     if (lattice != nullptr) {
         if constexpr(has_instance_schema<T>::value) {
-            lattice->bind_managed(m, obj.instance_schema());
+            lattice->bind_managed(m, obj.instance_schema(), {}, "", effective_scope);
         } else {
-            lattice->bind_managed(m, managed<T>::schema());
+            lattice->bind_managed(m, managed<T>::schema(), {}, "", effective_scope);
         }
     }
 
@@ -9153,8 +10381,9 @@ std::vector<global_id_t> managed<std::vector<T*>, std::enable_if_t<is_model<T>::
     // Link table may not exist yet
     if (!db->table_exists(link_table_)) return {};
 
-    // ORDER BY rowid to preserve insertion order
-    std::string sql = "SELECT rhs FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE ORDER BY rowid";
+    // Epoch 10: order by fractional-index (ord ASC, rhs ASC) under COLLATE "C"
+    std::string sql = "SELECT rhs FROM " + link_table_ +
+                      " WHERE lhs = ? COLLATE NOCASE ORDER BY ord ASC, rhs ASC";
     auto rows = db->query(sql, {parent_global_id_});
 
     std::vector<global_id_t> ids;
@@ -9174,7 +10403,9 @@ managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::get_typed_linked
     if (!is_bound() || link_table_.empty()) return {};
     if (!db->table_exists(link_table_)) return {};
 
-    std::string sql = "SELECT rhs_type, rhs FROM " + link_table_ + " WHERE lhs = ? COLLATE NOCASE ORDER BY rowid";
+    // Epoch 10: order by fractional-index (ord ASC, rhs ASC) under COLLATE "C"
+    std::string sql = "SELECT rhs_type, rhs FROM " + link_table_ +
+                      " WHERE lhs = ? COLLATE NOCASE ORDER BY ord ASC, rhs ASC";
     auto rows = db->query(sql, {parent_global_id_});
 
     std::vector<typed_link> links;
@@ -9197,26 +10428,32 @@ void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::add_virtual
     const global_id_t& child_global_id, const std::string& child_table) {
     if (!is_bound() || link_table_.empty()) return;
 
-    lattice->ensure_virtual_link_table(link_table_, table_name);
+    lattice->ensure_virtual_link_table(link_table_, table_name, /*is_list=*/true);
 
-    std::string sql = "INSERT OR IGNORE INTO " + link_table_ + " (lhs, rhs, rhs_type) VALUES (?, ?, ?)";
-    db->execute(sql, {parent_global_id_, child_global_id, child_table});
+    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    const std::string ord = lattice->next_list_ord(link_table_, parent_global_id_);
+    std::string sql = "INSERT OR IGNORE INTO " + link_table_ +
+                      " (lhs, rhs, rhs_type, scopeKey, ord) VALUES (?, ?, ?, ?, ?)";
+    db->execute(sql, {parent_global_id_, child_global_id, child_table, effective_scope, ord});
 }
 
 template<typename T>
 void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::add_link(const global_id_t& child_global_id) {
     if (!is_bound() || link_table_.empty()) return;
 
-    // Ensure link table exists
-    lattice->ensure_link_table(link_table_);
+    // Ensure link table exists (to-many list with ord column)
+    lattice->ensure_link_table(link_table_, table_name, target_table_, /*is_list=*/true);
 
     // OR IGNORE: list membership is a set — PRIMARY KEY(lhs, rhs) — so
     // appending an element that is already a member is a no-op, not a
     // constraint failure. Upsert paths re-append after rebinding to a
     // pre-existing row; erroring there would make every upsert+append
     // caller check membership first.
-    std::string sql = "INSERT OR IGNORE INTO " + link_table_ + " (lhs, rhs) VALUES (?, ?)";
-    db->execute(sql, {parent_global_id_, child_global_id});
+    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
+    const std::string ord = lattice->next_list_ord(link_table_, parent_global_id_);
+    std::string sql = "INSERT OR IGNORE INTO " + link_table_ +
+                      " (lhs, rhs, scopeKey, ord) VALUES (?, ?, ?, ?)";
+    db->execute(sql, {parent_global_id_, child_global_id, effective_scope, ord});
 }
 
 template<typename T>
@@ -9283,10 +10520,11 @@ void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::push_back(m
 // push_back(const T&) - the nice UX: trip.destinations.push_back(Destination{...})
 template<typename T>
 void managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::push_back(const T& obj) {
-    // Create managed version and bind to DB
+    // Create managed version and bind to DB (inheriting parent's scopeKey)
+    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
     managed<T> m(obj);
     if (lattice != nullptr) {
-        lattice->bind_managed(m, managed<T>::schema());
+        lattice->bind_managed(m, managed<T>::schema(), {}, "", effective_scope);
     }
 
     if (is_bound() && m.is_valid()) {
@@ -9434,9 +10672,10 @@ void results<T>::execute_query() {
     if (!db_) return;
 
     // Build SQL query
+    const std::string effective_where = effective_where_clause();
     std::string sql = "SELECT * FROM " + table_name_;
-    if (!where_clause_.empty()) {
-        sql += " WHERE " + where_clause_;
+    if (!effective_where.empty()) {
+        sql += " WHERE " + effective_where;
     }
     if (!order_clause_.empty()) {
         sql += " ORDER BY " + order_clause_;
@@ -9475,18 +10714,45 @@ notification_token results<T>::observe(observer_t callback) {
 
     const auto& schema = managed<T>::schema();
     std::string table_name = schema.table_name;
+    const std::string effective_where = effective_where_clause();
+    const std::string order_clause = order_clause_;
+    const size_t limit_val = limit_;
+    const size_t offset_val = offset_;
 
-    // Register observer that re-queries and calls the callback. The
-    // batched fire still re-queries once and delivers the snapshot —
-    // the legacy `observe(observer_t)` API doesn't surface per-row
-    // info, so the batch size is irrelevant; it just triggers a refresh.
+    auto build_sql = [=]() {
+        std::string sql = "SELECT * FROM " + table_name;
+        if (!effective_where.empty()) sql += " WHERE " + effective_where;
+        if (!order_clause.empty()) sql += " ORDER BY " + order_clause;
+        if (limit_val > 0) {
+            sql += " LIMIT " + std::to_string(limit_val);
+            if (offset_val > 0) sql += " OFFSET " + std::to_string(offset_val);
+        } else if (offset_val > 0) {
+            sql += " LIMIT -1 OFFSET " + std::to_string(offset_val);
+        }
+        return sql;
+    };
+
+    if (scope_key_) {
+        return db_->scoped(*scope_key_).add_table_observer(table_name,
+            [db = db_, callback = std::move(callback), build_sql](
+                const std::vector<lattice_db::change_event>& batch) {
+                (void)batch;
+                auto rows = db->query_read(build_sql());
+                std::vector<managed<T>> items;
+                items.reserve(rows.size());
+                for (const auto& row : rows) {
+                    items.push_back(db->template hydrate<T>(row));
+                }
+                callback(items);
+            });
+    }
+
+    // Register observer that re-queries and calls the callback.
     auto observer_id = db_->add_table_observer(table_name,
-        [db = db_, callback = std::move(callback), table_name](
+        [db = db_, callback = std::move(callback), build_sql](
             const std::vector<lattice_db::change_event>& batch) {
             (void)batch;
-            // Re-query to get fresh results using read connection
-            std::string sql = "SELECT * FROM " + table_name;
-            auto rows = db->query_read(sql);
+            auto rows = db->query_read(build_sql());
 
             std::vector<managed<T>> items;
             items.reserve(rows.size());
@@ -9514,6 +10780,23 @@ notification_token results<T>::observe(change_observer_t callback) {
 
     const auto& schema = managed<T>::schema();
     std::string table_name = schema.table_name;
+    const std::string effective_where = effective_where_clause();
+    const std::string order_clause = order_clause_;
+    const size_t limit_val = limit_;
+    const size_t offset_val = offset_;
+
+    auto build_sql = [=](const char* cols) {
+        std::string sql = std::string("SELECT ") + cols + " FROM " + table_name;
+        if (!effective_where.empty()) sql += " WHERE " + effective_where;
+        if (!order_clause.empty()) sql += " ORDER BY " + order_clause;
+        if (limit_val > 0) {
+            sql += " LIMIT " + std::to_string(limit_val);
+            if (offset_val > 0) sql += " OFFSET " + std::to_string(offset_val);
+        } else if (offset_val > 0) {
+            sql += " LIMIT -1 OFFSET " + std::to_string(offset_val);
+        }
+        return sql;
+    };
 
     // Track the previous state to compute diffs
     auto prev_ids = std::make_shared<std::vector<int64_t>>();
@@ -9521,76 +10804,71 @@ notification_token results<T>::observe(change_observer_t callback) {
         prev_ids->push_back(item.id());
     }
 
-    // Register observer that computes change info. Each batched fire
-    // produces one merged `results_change` covering every row in the
-    // batch — preserves the existing `observe(change_observer_t)` shape
-    // (one callback per fire) while honoring batched delivery from the
-    // notification path.
-    auto observer_id = db_->add_table_observer(table_name,
-        [this, db = db_, callback = std::move(callback), table_name, prev_ids](
+    auto handler = [this, db = db_, callback = std::move(callback), build_sql, prev_ids](
             const std::vector<lattice_db::change_event>& batch) {
+        // Re-query to get current state using read connection
+        auto rows = db->query_read(build_sql("id"));
 
-            // Re-query to get current state using read connection
-            std::string sql = "SELECT id FROM " + table_name;
-            auto rows = db->query_read(sql);
-
-            std::vector<int64_t> current_ids;
-            current_ids.reserve(rows.size());
-            for (const auto& row : rows) {
-                auto it = row.find("id");
-                if (it != row.end() && std::holds_alternative<int64_t>(it->second)) {
-                    current_ids.push_back(std::get<int64_t>(it->second));
-                }
+        std::vector<int64_t> current_ids;
+        current_ids.reserve(rows.size());
+        for (const auto& row : rows) {
+            auto it = row.find("id");
+            if (it != row.end() && std::holds_alternative<int64_t>(it->second)) {
+                current_ids.push_back(std::get<int64_t>(it->second));
             }
-
-            // Compute changes
-            typename results<T>::results_change change;
-            change.collection = this;
-
-            // Find insertions (in current but not in prev)
-            for (size_t i = 0; i < current_ids.size(); ++i) {
-                if (std::find(prev_ids->begin(), prev_ids->end(), current_ids[i]) == prev_ids->end()) {
-                    change.insertions.push_back(i);
-                }
-            }
-
-            // Find deletions (in prev but not in current)
-            for (size_t i = 0; i < prev_ids->size(); ++i) {
-                if (std::find(current_ids.begin(), current_ids.end(), (*prev_ids)[i]) == current_ids.end()) {
-                    change.deletions.push_back(i);
-                }
-            }
-
-            // Find modifications: any UPDATE entry in the batch whose
-            // row_id is still present in current_ids contributes a
-            // modification at that row's index.
-            for (const auto& [_, op, row_id, __, ___] : batch) {
-                if (op != "UPDATE") continue;
-                for (size_t i = 0; i < current_ids.size(); ++i) {
-                    auto it = std::find(prev_ids->begin(), prev_ids->end(), current_ids[i]);
-                    if (it != prev_ids->end() && current_ids[i] == row_id) {
-                        change.modifications.push_back(i);
-                    }
-                }
-            }
-
-            // Update prev_ids for next change
-            *prev_ids = current_ids;
-
-            // Update items_ with fresh data using read connection
-            std::string full_sql = "SELECT * FROM " + table_name;
-            auto full_rows = db->query_read(full_sql);
-            items_.clear();
-            items_.reserve(full_rows.size());
-            for (const auto& row : full_rows) {
-                items_.push_back(db->template hydrate<T>(row));
-            }
-
-            // Call callback
-            callback(change);
         }
-    );
 
+        // Compute changes
+        typename results<T>::results_change change;
+        change.collection = this;
+
+        // Find insertions (in current but not in prev)
+        for (size_t i = 0; i < current_ids.size(); ++i) {
+            if (std::find(prev_ids->begin(), prev_ids->end(), current_ids[i]) == prev_ids->end()) {
+                change.insertions.push_back(i);
+            }
+        }
+
+        // Find deletions (in prev but not in current)
+        for (size_t i = 0; i < prev_ids->size(); ++i) {
+            if (std::find(current_ids.begin(), current_ids.end(), (*prev_ids)[i]) == current_ids.end()) {
+                change.deletions.push_back(i);
+            }
+        }
+
+        // Find modifications: any UPDATE entry in the batch whose
+        // row_id is still present in current_ids contributes a
+        // modification at that row's index.
+        for (const auto& [_, op, row_id, __, ___] : batch) {
+            if (op != "UPDATE") continue;
+            for (size_t i = 0; i < current_ids.size(); ++i) {
+                auto it = std::find(prev_ids->begin(), prev_ids->end(), current_ids[i]);
+                if (it != prev_ids->end() && current_ids[i] == row_id) {
+                    change.modifications.push_back(i);
+                }
+            }
+        }
+
+        // Update prev_ids for next change
+        *prev_ids = current_ids;
+
+        // Update items_ with fresh data using read connection
+        auto full_rows = db->query_read(build_sql("*"));
+        items_.clear();
+        items_.reserve(full_rows.size());
+        for (const auto& row : full_rows) {
+            items_.push_back(db->template hydrate<T>(row));
+        }
+
+        // Call callback
+        callback(change);
+    };
+
+    if (scope_key_) {
+        return db_->scoped(*scope_key_).add_table_observer(table_name, std::move(handler));
+    }
+
+    auto observer_id = db_->add_table_observer(table_name, std::move(handler));
     return notification_token([db = db_, table_name, observer_id] {
         db->remove_table_observer(table_name, observer_id);
     });
@@ -10029,11 +11307,13 @@ inline void managed<std::vector<geo_bounds>>::push_back(const geo_bounds& bounds
         lattice->ensure_geo_bounds_list_table(table_name, column_name);
     }
 
-    // Insert into list table
+    // Insert into list table with parent's scopeKey
+    const std::string effective_scope = scope_key_.empty() ? std::string(kDefaultScopeKey) : scope_key_;
     std::string sql = "INSERT INTO " + list_table_ +
-        " (parent_id, minLat, maxLat, minLon, maxLon) VALUES (?, ?, ?, ?, ?)";
+        " (parent_id, scopeKey, minLat, maxLat, minLon, maxLon) VALUES (?, ?, ?, ?, ?, ?)";
     db->execute(sql, {
         parent_global_id_,
+        effective_scope,
         bounds.min_lat,
         bounds.max_lat,
         bounds.min_lon,

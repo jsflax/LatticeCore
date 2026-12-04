@@ -14,8 +14,57 @@
 #include <random>
 #include <sstream>
 #include <iomanip>
+#include <string_view>
 
 namespace lattice {
+
+// Default scope key for unscoped / legacy tables and views (Storage Epoch 10).
+inline constexpr const char* kDefaultScopeKey = "default";
+
+/// Controls how Lattice writes local AuditLog entries.
+/// - `none`: No AuditLog triggers are installed (ideal for single-context Wasm
+///   or Sync v2 stores that don't need local cross-process notifications).
+/// - `bounded_header_ring`: Triggers write header-only AuditLog rows
+///   (`changedFields = '{}'`, retaining `tableName`, `operation`, `rowId`,
+///   `globalRowId`, `changedFieldsNames`) and automatically prune
+///   `id <= MAX(id) - max_rows` (~640 KB ceiling at default `max_rows = 8192`),
+///   keeping `handle_cross_process_notification()` working unchanged.
+/// - `full_audit_log`: Legacy Sync v1 behavior writing full JSON column values.
+enum class local_history_mode : int32_t {
+    none = 0,
+    bounded_header_ring = 1,
+    full_audit_log = 2
+};
+
+struct local_history_config {
+    static constexpr int64_t kDefaultRingMaxRows = 8192;
+
+    local_history_mode mode = local_history_mode::full_audit_log;
+    int64_t max_rows = kDefaultRingMaxRows;
+
+    static constexpr local_history_config none() noexcept {
+        return {local_history_mode::none, 0};
+    }
+
+    static constexpr local_history_config bounded_header_ring(
+        int64_t max_rows = kDefaultRingMaxRows) noexcept {
+        return {local_history_mode::bounded_header_ring,
+                max_rows > 0 ? max_rows : kDefaultRingMaxRows};
+    }
+
+    static constexpr local_history_config full_audit_log() noexcept {
+        return {local_history_mode::full_audit_log, 0};
+    }
+
+    bool operator==(const local_history_config& other) const noexcept {
+        return mode == other.mode &&
+               (mode != local_history_mode::bounded_header_ring || max_rows == other.max_rows);
+    }
+
+    bool operator!=(const local_history_config& other) const noexcept {
+        return !(*this == other);
+    }
+};
 
 // Timestamp type (milliseconds since Unix epoch, like Date in Swift)
 using timestamp_t = std::chrono::system_clock::time_point;
@@ -77,6 +126,106 @@ struct uuid_t {
         result.bytes[8] = (result.bytes[8] & 0x3F) | 0x80;  // Variant 1
 
         return result;
+    }
+
+    // Generate a deterministic RFC 4122 UUIDv5 (SHA-1(namespace || name))
+    static uuid_t v5(const uuid_t& ns, std::string_view name) {
+        auto rotl32 = [](uint32_t x, unsigned n) noexcept -> uint32_t {
+            return (x << n) | (x >> (32U - n));
+        };
+
+        std::vector<uint8_t> msg;
+        msg.reserve(16 + name.size() + 64);
+        msg.insert(msg.end(), ns.bytes.begin(), ns.bytes.end());
+        msg.insert(msg.end(),
+                   reinterpret_cast<const uint8_t*>(name.data()),
+                   reinterpret_cast<const uint8_t*>(name.data()) + name.size());
+
+        const uint64_t bit_len = static_cast<uint64_t>(msg.size()) * 8ULL;
+        msg.push_back(0x80);
+        while ((msg.size() % 64) != 56) {
+            msg.push_back(0x00);
+        }
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            msg.push_back(static_cast<uint8_t>((bit_len >> shift) & 0xFF));
+        }
+
+        uint32_t h0 = 0x67452301U;
+        uint32_t h1 = 0xEFCDAB89U;
+        uint32_t h2 = 0x98BADCFEU;
+        uint32_t h3 = 0x10325476U;
+        uint32_t h4 = 0xC3D2E1F0U;
+
+        uint32_t w[80];
+        for (size_t offset = 0; offset < msg.size(); offset += 64) {
+            for (int i = 0; i < 16; ++i) {
+                const size_t idx = offset + static_cast<size_t>(i) * 4;
+                w[i] = (static_cast<uint32_t>(msg[idx]) << 24) |
+                       (static_cast<uint32_t>(msg[idx + 1]) << 16) |
+                       (static_cast<uint32_t>(msg[idx + 2]) << 8) |
+                       static_cast<uint32_t>(msg[idx + 3]);
+            }
+            for (int i = 16; i < 80; ++i) {
+                w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+            }
+
+            uint32_t a = h0;
+            uint32_t b = h1;
+            uint32_t c = h2;
+            uint32_t d = h3;
+            uint32_t e = h4;
+
+            for (int i = 0; i < 80; ++i) {
+                uint32_t f = 0;
+                uint32_t k = 0;
+                if (i < 20) {
+                    f = (b & c) | ((~b) & d);
+                    k = 0x5A827999U;
+                } else if (i < 40) {
+                    f = b ^ c ^ d;
+                    k = 0x6ED9EBA1U;
+                } else if (i < 60) {
+                    f = (b & c) | (b & d) | (c & d);
+                    k = 0x8F1BBCDCU;
+                } else {
+                    f = b ^ c ^ d;
+                    k = 0xCA62C1D6U;
+                }
+                const uint32_t temp = rotl32(a, 5) + f + e + k + w[i];
+                e = d;
+                d = c;
+                c = rotl32(b, 30);
+                b = a;
+                a = temp;
+            }
+
+            h0 += a;
+            h1 += b;
+            h2 += c;
+            h3 += d;
+            h4 += e;
+        }
+
+        const uint32_t words[4] = {h0, h1, h2, h3};
+        uuid_t result;
+        for (int i = 0; i < 4; ++i) {
+            result.bytes[static_cast<size_t>(i) * 4 + 0] = static_cast<uint8_t>((words[i] >> 24) & 0xFF);
+            result.bytes[static_cast<size_t>(i) * 4 + 1] = static_cast<uint8_t>((words[i] >> 16) & 0xFF);
+            result.bytes[static_cast<size_t>(i) * 4 + 2] = static_cast<uint8_t>((words[i] >> 8) & 0xFF);
+            result.bytes[static_cast<size_t>(i) * 4 + 3] = static_cast<uint8_t>(words[i] & 0xFF);
+        }
+        result.bytes[6] = (result.bytes[6] & 0x0F) | 0x50;  // Version 5
+        result.bytes[8] = (result.bytes[8] & 0x3F) | 0x80;  // RFC 4122 variant 1
+        return result;
+    }
+
+    // Fixed RFC 4122 namespace UUID for Lattice deterministic @Unique upsert seeds:
+    // "4c617474-6963-5570-8365-727453656564"
+    static constexpr std::array<uint8_t, 16> upsert_namespace_bytes() noexcept {
+        return {
+            0x4c, 0x61, 0x74, 0x74, 0x69, 0x63, 0x55, 0x70,
+            0x83, 0x65, 0x72, 0x74, 0x53, 0x65, 0x65, 0x64
+        };
     }
 
     bool operator==(const uuid_t& other) const { return bytes == other.bytes; }

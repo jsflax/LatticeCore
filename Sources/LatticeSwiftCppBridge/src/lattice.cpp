@@ -459,11 +459,24 @@ void swift_lattice::persist_union_values(swift_dynamic_object& unmanaged_obj,
             }
         }
 
+        // Resolve parent's scopeKey so the owned union row belongs to the same scope
+        std::string parent_scope = kDefaultScopeKey;
+        try {
+            auto srows = db().query("SELECT scopeKey FROM " + table_name + " WHERE id = ? LIMIT 1", {parent_id});
+            if (!srows.empty()) {
+                auto sit = srows[0].find("scopeKey");
+                if (sit != srows[0].end() && std::holds_alternative<std::string>(sit->second)) {
+                    parent_scope = std::get<std::string>(sit->second);
+                }
+            }
+        } catch (...) {}
+
         // Build INSERT — only read values for the ACTIVE case, NULL for all others
-        std::string cols = "globalId, \"case\"";
-        std::string placeholders = "?, ?";
+        std::string cols = "globalId, scopeKey, \"case\"";
+        std::string placeholders = "?, ?, ?";
         std::vector<column_value_t> params;
         params.push_back(new_gid);
+        params.push_back(parent_scope);
         params.push_back(uval_ptr->case_name);
 
         for (const auto& ci : all_cols) {
@@ -549,6 +562,9 @@ void swift_lattice::ensure_swift_tables(const SchemaVector &schemas)  {
         dispatch_vec0_reconcile(schemas);
         return;
     }
+
+    // Retire any Epoch 9 predecessor writer capability guards before migration DML.
+    detail::drop_predecessor_sync_storage_guards(db());
     // NOTE: No unconditional defer{commit} — if an exception occurs during
     // migration, the transaction destructor will rollback, preventing
     // partial migration state (table rebuilt but version not bumped).
@@ -852,7 +868,7 @@ void swift_lattice::ensure_swift_tables(const SchemaVector &schemas)  {
                     if (parent_gid.empty() || child_gid.empty()) continue;
 
                     std::string link_table = "_" + table_name + "_" + prop.target_table + "_" + link_name;
-                    lattice_db::ensure_link_table(link_table, table_name, prop.target_table);
+                    lattice_db::ensure_link_table(link_table, table_name, prop.target_table, /*is_list=*/false);
                     db().execute("INSERT OR REPLACE INTO " + link_table +
                         " (lhs, rhs) VALUES ('" + parent_gid + "', '" + child_gid + "')");
                 }
@@ -867,14 +883,15 @@ void swift_lattice::ensure_swift_tables(const SchemaVector &schemas)  {
                     if (prop.kind != property_kind::list || prop.is_geo_bounds) continue;
 
                     std::string link_table = "_" + table_name + "_" + prop.target_table + "_" + list_name;
-                    lattice_db::ensure_link_table(link_table, table_name, prop.target_table);
+                    lattice_db::ensure_link_table(link_table, table_name, prop.target_table, /*is_list=*/true);
 
                     for (auto& elem_ptr : list_ptr->unmanaged_) {
                         if (!elem_ptr) continue;
                         std::string child_gid = elem_ptr->get_string("globalId");
                         if (parent_gid.empty() || child_gid.empty()) continue;
+                        const std::string ord = lattice_db::next_list_ord(link_table, parent_gid);
                         db().execute("INSERT OR REPLACE INTO " + link_table +
-                            " (lhs, rhs) VALUES ('" + parent_gid + "', '" + child_gid + "')");
+                            " (lhs, rhs, ord) VALUES (?, ?, ?)", {parent_gid, child_gid, ord});
                     }
                 }
 
@@ -987,15 +1004,18 @@ void swift_lattice::ensure_swift_tables(const SchemaVector &schemas)  {
     for (const auto& entry : schemas) {
         for (const auto& [name, desc] : entry.properties) {
             std::string link_table_name;
-            if (desc.kind == property_kind::virtual_list || desc.kind == property_kind::virtual_link) {
+            if (desc.kind == property_kind::virtual_list) {
                 link_table_name = "_" + entry.table_name + "_" + name;
-                lattice_db::ensure_virtual_link_table(link_table_name, entry.table_name);
+                lattice_db::ensure_virtual_link_table(link_table_name, entry.table_name, /*is_list=*/true);
+            } else if (desc.kind == property_kind::virtual_link) {
+                link_table_name = "_" + entry.table_name + "_" + name;
+                lattice_db::ensure_virtual_link_table(link_table_name, entry.table_name, /*is_list=*/false);
             } else if (desc.kind == property_kind::link && !desc.target_table.empty()) {
                 link_table_name = "_" + entry.table_name + "_" + std::string(desc.target_table) + "_" + name;
-                lattice_db::ensure_link_table(link_table_name, entry.table_name, std::string(desc.target_table));
+                lattice_db::ensure_link_table(link_table_name, entry.table_name, std::string(desc.target_table), /*is_list=*/false);
             } else if (desc.kind == property_kind::list && !desc.is_geo_bounds && !desc.target_table.empty()) {
                 link_table_name = "_" + entry.table_name + "_" + std::string(desc.target_table) + "_" + name;
-                lattice_db::ensure_link_table(link_table_name, entry.table_name, std::string(desc.target_table));
+                lattice_db::ensure_link_table(link_table_name, entry.table_name, std::string(desc.target_table), /*is_list=*/true);
             }
             if (!link_table_name.empty()) {
                 // Store "parent_table:property_name" so flush_changes can
@@ -1113,13 +1133,22 @@ void swift_lattice::ensure_swift_tables(const SchemaVector &schemas)  {
                 }
             }
 
+            // Epoch 10: compile @Unique constraints as UNIQUE(scopeKey, <cols...>).
+            const auto scoped_cols = normalize_scoped_conflict_columns(resolved_cols);
+
             std::ostringstream idx_name;
             idx_name << "unique_" << entry.table_name << "_" << i;
 
+            if (lattice_db::unique_index_matches_columns(idx_name.str(), scoped_cols)) {
+                continue;
+            }
+            // Drop any legacy Epoch 9 unscoped index before recreating as UNIQUE(scopeKey, ...).
+            db().execute("DROP INDEX IF EXISTS \"" + idx_name.str() + "\"");
+
             std::ostringstream cols_ss;
-            for (size_t j = 0; j < resolved_cols.size(); ++j) {
+            for (size_t j = 0; j < scoped_cols.size(); ++j) {
                 if (j > 0) cols_ss << ", ";
-                cols_ss << resolved_cols[j];
+                cols_ss << scoped_cols[j];
             }
             std::string col_list = cols_ss.str();
 
@@ -1129,7 +1158,7 @@ void swift_lattice::ensure_swift_tables(const SchemaVector &schemas)  {
             try {
                 db().execute(sql.str());
             } catch (...) {
-                // Duplicate data exists — deduplicate (keep newest row per group).
+                // Duplicate data exists — deduplicate (keep newest row per scoped group).
                 LOG_WARN("swift_lattice", "Deduplicating %s for unique constraint on (%s)",
                          entry.table_name.c_str(), col_list.c_str());
                 db().execute(
@@ -1187,7 +1216,11 @@ std::string swift_lattice::compute_swift_fingerprint_key(const SchemaVector& sch
     out << "swift\n"
         << "epoch:" << kLatticeSchemaFormatEpoch << '\n'
         << "audit_real_precision:" << kAuditRealPrecisionTemplateVersion << '\n'
-        << "target_schema_version:" << swift_config_.target_schema_version << '\n';
+        << "target_schema_version:" << swift_config_.target_schema_version << '\n'
+        << "local_history_mode:" << static_cast<int>(config().local_history.mode) << '\n';
+    if (config().local_history.mode == local_history_mode::bounded_header_ring) {
+        out << "local_history_max_rows:" << config().local_history.max_rows << '\n';
+    }
     // Sort tables and property names: SchemaVector order follows the Swift
     // call site and SwiftSchema is an unordered_map — neither is stable.
     std::vector<const swift_schema_entry*> sorted;

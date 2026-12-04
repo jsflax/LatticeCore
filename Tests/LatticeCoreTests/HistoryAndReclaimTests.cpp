@@ -738,7 +738,7 @@ TEST(AuditPrecision, ExistingFingerprintUpgradesRealTriggersOnceWithoutChangingW
     {
         auto* ref = lattice::swift_lattice_ref::create(config, schemas);
         auto& db = *ref->get();
-        EXPECT_EQ(lattice::lattice_db::schema_format_epoch(), 9);
+        EXPECT_EQ(lattice::lattice_db::schema_format_epoch(), 10);
         EXPECT_EQ(count(db.db(), "SELECT CAST(value AS INTEGER) FROM _lattice_meta WHERE key='schema_version'"), 1);
         EXPECT_EQ(count(db.db(), "SELECT COUNT(*) FROM AuditLog"), audit_before);
         EXPECT_EQ(std::get<double>(db.db().query("SELECT exact FROM HxUpgradeReal")[0].at("exact")), precise);
@@ -897,7 +897,7 @@ void exercise_reference_audit_upgrade(bool incomplete_version_one) {
     int64_t repaired_cookie = 0;
     {
         lattice::swift_lattice db(config, schemas);
-        EXPECT_EQ(lattice::lattice_db::schema_format_epoch(), 9);
+        EXPECT_EQ(lattice::lattice_db::schema_format_epoch(), 10);
         EXPECT_EQ(count(db.db(), "SELECT CAST(value AS INTEGER) FROM _lattice_meta WHERE key='schema_version'"), 1);
         EXPECT_EQ(db.db().query("SELECT * FROM HxReferenceOwner ORDER BY id"), owners_before);
         EXPECT_EQ(db.db().query("SELECT * FROM _HxReferenceState ORDER BY id"), unions_before);

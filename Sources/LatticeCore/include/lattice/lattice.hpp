@@ -10411,9 +10411,10 @@ std::vector<global_id_t> managed<std::vector<T*>, std::enable_if_t<is_model<T>::
     // Link table may not exist yet
     if (!db->table_exists(link_table_)) return {};
 
-    // Epoch 10: order by fractional-index (ord ASC, rhs ASC) under COLLATE "C"
+    // Epoch 10: order by fractional-index (ord ASC, rhs ASC) under COLLATE "C";
+    // legacy v1 sync rows omit `ord` (default '') and preserve replay rowid order.
     std::string sql = "SELECT rhs FROM " + link_table_ +
-                      " WHERE lhs = ? COLLATE NOCASE ORDER BY ord ASC, rhs ASC";
+                      " WHERE lhs = ? COLLATE NOCASE ORDER BY ord ASC, CASE WHEN ord = '' THEN rowid ELSE 0 END ASC, rhs ASC";
     auto rows = db->query(sql, {parent_global_id_});
 
     std::vector<global_id_t> ids;
@@ -10433,9 +10434,10 @@ managed<std::vector<T*>, std::enable_if_t<is_model<T>::value>>::get_typed_linked
     if (!is_bound() || link_table_.empty()) return {};
     if (!db->table_exists(link_table_)) return {};
 
-    // Epoch 10: order by fractional-index (ord ASC, rhs ASC) under COLLATE "C"
+    // Epoch 10: order by fractional-index (ord ASC, rhs ASC) under COLLATE "C";
+    // legacy v1 sync rows omit `ord` (default '') and preserve replay rowid order.
     std::string sql = "SELECT rhs_type, rhs FROM " + link_table_ +
-                      " WHERE lhs = ? COLLATE NOCASE ORDER BY ord ASC, rhs ASC";
+                      " WHERE lhs = ? COLLATE NOCASE ORDER BY ord ASC, CASE WHEN ord = '' THEN rowid ELSE 0 END ASC, rhs ASC";
     auto rows = db->query(sql, {parent_global_id_});
 
     std::vector<typed_link> links;

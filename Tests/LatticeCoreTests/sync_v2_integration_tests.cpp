@@ -966,4 +966,123 @@ TEST(SyncV2Integration, BridgeSyncV2SchemaMapAndUnionLinkScopePropagation) {
     delete ref;
 }
 
+TEST(SyncV2Integration, LegacyV1EmptyOrdPreservesRowidWhileNonEmptyOrdUsesFractionalOrder) {
+    // Regression for #77: legacy v1 sync omits `ord` (SQLite default ''), so synced
+    // link rows must preserve exact replay rowid order instead of sorting by random
+    // UUID `rhs`, while non-empty fractional-index `ord` rows still break ties
+    // deterministically by `(ord ASC, rhs ASC)` regardless of insertion rowid.
+    lattice::SchemaVector schemas;
+
+    lattice::SwiftSchema item_props;
+    {
+        lattice::property_descriptor name_p;
+        name_p.name = "name";
+        name_p.column_name = "name";
+        name_p.type = lattice::column_type::text;
+        name_p.kind = lattice::property_kind::primitive;
+        item_props["name"] = name_p;
+    }
+    schemas.push_back({"OrdItem", item_props, {}});
+
+    lattice::SwiftSchema container_props;
+    {
+        lattice::property_descriptor typed_list;
+        typed_list.name = "items";
+        typed_list.column_name = "items";
+        typed_list.type = lattice::column_type::text;
+        typed_list.kind = lattice::property_kind::list;
+        typed_list.target_table = "OrdItem";
+        typed_list.link_table = "_OrdContainer_OrdItem_items";
+        container_props["items"] = typed_list;
+
+        lattice::property_descriptor vlist;
+        vlist.name = "vitems";
+        vlist.column_name = "vitems";
+        vlist.type = lattice::column_type::text;
+        vlist.kind = lattice::property_kind::virtual_list;
+        vlist.target_table = "OrdItem";
+        vlist.link_table = "_OrdContainer_vitems";
+        container_props["vitems"] = vlist;
+    }
+    schemas.push_back({"OrdContainer", container_props, {}});
+
+    lattice::swift_configuration cfg;
+    cfg.path = "";  // in-memory
+    auto* ref = lattice::swift_lattice_ref::create(cfg, schemas);
+    ASSERT_NE(ref, nullptr);
+    auto& db = ref->get()->db();
+
+    lattice::swift_dynamic_object parent_sdo;
+    parent_sdo.table_name = "OrdContainer";
+    parent_sdo.properties = container_props;
+    auto parent_dobj = std::make_shared<lattice::dynamic_object>(parent_sdo);
+    auto* parent_ref = lattice::dynamic_object_ref::wrap(parent_dobj);
+    lattice::cxx_error add_err;
+    ref->add(*parent_ref, add_err);
+    ASSERT_TRUE(add_err.msg.empty()) << add_err.msg;
+    const std::string parent_gid = parent_ref->get_string("globalId");
+    ASSERT_FALSE(parent_gid.empty());
+
+    // Insert 5 target items with explicit reverse-alphabetical globalIds for both
+    // legacy v1 rows (ord = '') and fractional-index tied rows (ord = 'V').
+    auto insert_item = [&](const std::string& gid, const std::string& name) {
+        db.execute("INSERT INTO OrdItem (globalId, scopeKey, name) VALUES (?, 'default', ?)",
+                   {gid, name});
+    };
+    insert_item("gid-z-first", "first");
+    insert_item("gid-m-second", "second");
+    insert_item("gid-a-third", "third");
+    insert_item("gid-w-tie-hi", "tie-hi");
+    insert_item("gid-b-tie-lo", "tie-lo");
+
+    // 1. Typed link list: 3 legacy v1 rows (omitting `ord` -> '') followed by 2 tied fractional rows.
+    db.execute("INSERT INTO _OrdContainer_OrdItem_items (lhs, rhs) VALUES (?, ?)", {parent_gid, "gid-z-first"});
+    db.execute("INSERT INTO _OrdContainer_OrdItem_items (lhs, rhs) VALUES (?, ?)", {parent_gid, "gid-m-second"});
+    db.execute("INSERT INTO _OrdContainer_OrdItem_items (lhs, rhs) VALUES (?, ?)", {parent_gid, "gid-a-third"});
+    db.execute("INSERT INTO _OrdContainer_OrdItem_items (lhs, rhs, ord) VALUES (?, ?, 'V')", {parent_gid, "gid-w-tie-hi"});
+    db.execute("INSERT INTO _OrdContainer_OrdItem_items (lhs, rhs, ord) VALUES (?, ?, 'V')", {parent_gid, "gid-b-tie-lo"});
+
+    // 2. Virtual link list: same pattern.
+    db.execute("INSERT INTO _OrdContainer_vitems (lhs, rhs, rhs_type) VALUES (?, ?, 'OrdItem')", {parent_gid, "gid-z-first"});
+    db.execute("INSERT INTO _OrdContainer_vitems (lhs, rhs, rhs_type) VALUES (?, ?, 'OrdItem')", {parent_gid, "gid-m-second"});
+    db.execute("INSERT INTO _OrdContainer_vitems (lhs, rhs, rhs_type) VALUES (?, ?, 'OrdItem')", {parent_gid, "gid-a-third"});
+    db.execute("INSERT INTO _OrdContainer_vitems (lhs, rhs, rhs_type, ord) VALUES (?, ?, 'OrdItem', 'V')", {parent_gid, "gid-w-tie-hi"});
+    db.execute("INSERT INTO _OrdContainer_vitems (lhs, rhs, rhs_type, ord) VALUES (?, ?, 'OrdItem', 'V')", {parent_gid, "gid-b-tie-lo"});
+
+    const std::vector<std::string> expected = {
+        "gid-z-first", "gid-m-second", "gid-a-third", "gid-b-tie-lo", "gid-w-tie-hi"
+    };
+
+    auto* typed_ll = parent_ref->get_link_list("items");
+    ASSERT_NE(typed_ll, nullptr);
+    ASSERT_EQ(typed_ll->size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        auto* elem_ref = (*typed_ll)[i].getObjectRef();
+        EXPECT_EQ(elem_ref->get_string("globalId"), expected[i]) << "typed list idx " << i;
+        delete elem_ref;
+    }
+    // Verify list.cpp find_where() ROW_NUMBER() window uses the exact same ordering!
+    const auto second_pos = typed_ll->get()->find_where("name = 'second'");
+    ASSERT_EQ(second_pos.size(), 1u);
+    EXPECT_EQ(second_pos[0], 1u);
+    const auto tie_lo_pos = typed_ll->get()->find_where("name = 'tie-lo'");
+    ASSERT_EQ(tie_lo_pos.size(), 1u);
+    EXPECT_EQ(tie_lo_pos[0], 3u);
+    delete typed_ll;
+
+    auto* virt_ll = parent_ref->get_link_list("vitems");
+    ASSERT_NE(virt_ll, nullptr);
+    ASSERT_EQ(virt_ll->size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        auto* elem_ref = (*virt_ll)[i].getObjectRef();
+        EXPECT_EQ(elem_ref->get_string("globalId"), expected[i]) << "virtual list idx " << i;
+        delete elem_ref;
+    }
+    delete virt_ll;
+
+    delete parent_ref;
+    ref->close();
+    delete ref;
+}
+
 }  // namespace

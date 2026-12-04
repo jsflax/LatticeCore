@@ -236,6 +236,12 @@ public:
     bool exclusive_writer_is_current_thread() const noexcept {
         return exclusive_owner_.load(std::memory_order_acquire) == std::this_thread::get_id();
     }
+    bool foreign_exclusive_writer_active() const noexcept {
+        const auto owner = exclusive_owner_.load(std::memory_order_acquire);
+        return owner != std::thread::id{} && owner != std::this_thread::get_id();
+    }
+    /// Block while another thread owns the exclusive writer transaction.
+    void wait_for_foreign_exclusive_writer() const;
 
     // Execute SQL with optional params (for INSERT/UPDATE/DELETE without return)
     void execute(const std::string& sql,
@@ -353,7 +359,6 @@ private:
     mutable std::mutex exclusive_mutex_;
     mutable std::condition_variable exclusive_cv_;
     std::atomic<std::thread::id> exclusive_owner_{};
-    void wait_for_foreign_exclusive_writer() const;
     void release_exclusive_writer() noexcept;
     column_value_t extract_column(sqlite3_stmt* stmt, int index);
     void seal_if_settled_locked() noexcept;

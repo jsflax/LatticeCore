@@ -1699,8 +1699,7 @@ public:
     }
     void commit() {
         if (owns_ && !done_) {
-            done_ = true;
-            db_.end_exclusive_writer_transaction(true);
+            db_.end_exclusive_writer_transaction(true);  // throws -> destructor rolls back
         }
         done_ = true;
     }
@@ -1712,6 +1711,28 @@ private:
     bool owns_ = false;
     bool done_ = false;
 };
+
+/// Entry for synchronizer_v2 PUBLIC APIs (which may be called from a user
+/// thread that is itself inside a transaction). Always called BEFORE taking
+/// synchronizer_v2::mutex_:
+///  - nested on the exclusive owner thread: no-op;
+///  - another thread's Sync v2 exclusive txn active: wait for it to finish;
+///  - connection idle: take an exclusive txn;
+///  - otherwise a (caller-owned) user transaction is open: write inline into it.
+void enter_sync_db_scope(database& db, std::optional<sync_exclusive_txn>& sx) {
+    if (db.is_closed() || db.exclusive_writer_is_current_thread()) return;
+    for (;;) {
+        if (!db.is_in_transaction()) {
+            sx.emplace(db);
+            return;
+        }
+        if (db.foreign_exclusive_writer_active()) {
+            db.wait_for_foreign_exclusive_writer();
+            continue;
+        }
+        return;
+    }
+}
 
 }  // namespace
 synchronizer_v2::synchronizer_v2(database& db,
@@ -1830,14 +1851,25 @@ void synchronizer_v2::connect() {
 }
 
 void synchronizer_v2::disconnect() {
+    // Lock order: exclusive txn BEFORE mutex_. Release in-flight claims now when
+    // safe; otherwise the next claim (under its exclusive txn) releases them.
+    release_in_flight_pending_.store(true, std::memory_order_release);
+    {
+        std::optional<sync_exclusive_txn> sx;
+        try { enter_sync_db_scope(db_, sx); } catch (...) {}
+        if (sx || db_.exclusive_writer_is_current_thread()) {
+            try {
+                outbox_v2::release_in_flight(db_);
+                if (sx) sx->commit();
+                release_in_flight_pending_.store(false, std::memory_order_release);
+            } catch (...) {}
+        }
+    }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     const auto st = state();
     if (st == sync_v2_state::disconnected || st == sync_v2_state::closed) return;
     set_state(sync_v2_state::closing);
     active_bootstraps_.clear();
-    if (!db_.is_closed()) {
-        outbox_v2::release_in_flight(db_);
-    }
     if (transport_) {
         transport_->disconnect();
     }
@@ -1846,7 +1878,9 @@ void synchronizer_v2::disconnect() {
 
 void synchronizer_v2::subscribe(const std::vector<std::string>& scope_keys) {
     if (scope_keys.empty()) return;
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::optional<sync_exclusive_txn> sx;
+    enter_sync_db_scope(db_, sx);
+    std::unique_lock<std::recursive_mutex> lock(mutex_);
     for (const auto& sk : scope_keys) {
         desired_scopes_.insert(sk);
         scope_record rec = read_scope_record(db_, sk).value_or(scope_record{sk, 0, scope_state::unsubscribed, 0.0, false});
@@ -1856,6 +1890,9 @@ void synchronizer_v2::subscribe(const std::vector<std::string>& scope_keys) {
         rec.last_accessed_at = now_unix_seconds();
         upsert_scope_record(db_, rec);
     }
+    lock.unlock();  // never drain/nudge while holding mutex_ (lock order: exclusive -> mutex_)
+    if (sx) sx->commit();
+    lock.lock();
     if (is_ready()) {
         send_subscribe_for_scopes(scope_keys);
     }
@@ -1863,7 +1900,9 @@ void synchronizer_v2::subscribe(const std::vector<std::string>& scope_keys) {
 
 void synchronizer_v2::unsubscribe(const std::vector<std::string>& scope_keys) {
     if (scope_keys.empty()) return;
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::optional<sync_exclusive_txn> sx;
+    enter_sync_db_scope(db_, sx);
+    std::unique_lock<std::recursive_mutex> lock(mutex_);
     for (const auto& sk : scope_keys) {
         desired_scopes_.erase(sk);
         active_bootstraps_.erase(sk);
@@ -1873,6 +1912,9 @@ void synchronizer_v2::unsubscribe(const std::vector<std::string>& scope_keys) {
             upsert_scope_record(db_, *rec);
         }
     }
+    lock.unlock();  // never drain/nudge while holding mutex_ (lock order: exclusive -> mutex_)
+    if (sx) sx->commit();
+    lock.lock();
     if (is_ready()) {
         wire_v2::frame f;
         f.flags = negotiated_intern_ ? wire_v2::kFlagIntern : 0;
@@ -1883,21 +1925,28 @@ void synchronizer_v2::unsubscribe(const std::vector<std::string>& scope_keys) {
 }
 
 void synchronizer_v2::cancel_scope_for_eviction(const std::string& scope_key) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (desired_scopes_.count(scope_key)) {
-        unsubscribe({scope_key});
+    std::optional<sync_exclusive_txn> sx;
+    enter_sync_db_scope(db_, sx);
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (desired_scopes_.count(scope_key)) {
+            unsubscribe({scope_key});
+        }
+        active_bootstraps_.erase(scope_key);
     }
-    active_bootstraps_.erase(scope_key);
+    if (sx) sx->commit();
 }
 
 void synchronizer_v2::evict_scope(const std::string& scope_key) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::optional<sync_exclusive_txn> sx;
+    enter_sync_db_scope(db_, sx);
     cancel_scope_for_eviction(scope_key);
     if (owner_db_) {
         owner_db_->evict_scope(scope_key);
     } else {
         sync_v2_applier::evict_scope_local(db_, schema_, scope_key);
     }
+    if (sx) sx->commit();
 }
 
 std::optional<scope_record> synchronizer_v2::get_scope_record(const std::string& scope_key) {
@@ -1909,24 +1958,32 @@ int64_t synchronizer_v2::enqueue_local_tx(const std::string& scope_key,
                                           const std::vector<wire_v2::instruction>& instructions,
                                           bool apply_locally) {
     if (instructions.empty()) return 0;
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    const auto stamp = clock_->tick_local();
-
-    const bool own_txn = !db_.is_in_transaction();
-    if (own_txn) db_.begin_transaction();
     int64_t tx_id = 0;
-    try {
-        if (apply_locally) {
-            lattice_db::sync_v2_capture_suppress_guard suppress_capture;
-            sync_v2_applier::apply_batch(db_, schema_, scope_key, instructions, false);
+    {
+        std::optional<sync_exclusive_txn> sx;
+        enter_sync_db_scope(db_, sx);
+        std::unique_lock<std::recursive_mutex> lock(mutex_);
+        const auto stamp = clock_->tick_local();
+
+        const bool own_txn = !db_.is_in_transaction();
+        if (own_txn) db_.begin_transaction();
+        try {
+            if (apply_locally) {
+                lattice_db::sync_v2_capture_suppress_guard suppress_capture;
+                sync_v2_applier::apply_batch(db_, schema_, scope_key, instructions, false);
+            }
+            tx_id = outbox_v2::enqueue(db_, scope_key, stamp.raw, instructions);
+            if (own_txn) db_.commit();
+        } catch (...) {
+            if (own_txn) db_.rollback();
+            throw;
         }
-        tx_id = outbox_v2::enqueue(db_, scope_key, stamp.raw, instructions);
-        if (own_txn) db_.commit();
-    } catch (...) {
-        if (own_txn) db_.rollback();
-        throw;
+        lock.unlock();  // never drain/nudge while holding mutex_ (lock order: exclusive -> mutex_)
+        if (sx) sx->commit();
+        lock.lock();
     }
 
+    // mutex_ released: upload_pending takes its own exclusive txn first.
     if (is_ready()) {
         upload_pending();
     }
@@ -1948,10 +2005,15 @@ size_t synchronizer_v2::upload_pending() {
     }
     std::vector<outbox_v2_entry> batch;
     sync_exclusive_txn claim_txn(db_);
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::unique_lock<std::recursive_mutex> lock(mutex_);
     if (!is_ready() || !transport_) return 0;
+    if (release_in_flight_pending_.exchange(false, std::memory_order_acq_rel)) {
+        outbox_v2::release_in_flight(db_);
+    }
     batch = outbox_v2::claim_pending(db_);
+    lock.unlock();  // never drain/nudge while holding mutex_ (lock order: exclusive -> mutex_)
     claim_txn.commit();
+    lock.lock();
 
     size_t sent = 0;
     for (const auto& entry : batch) {
@@ -2002,19 +2064,22 @@ bool synchronizer_v2::send_ping() {
 }
 
 bool synchronizer_v2::refresh_auth(wire_v2::auth_mode mode, const std::string& auth_token) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    config_.auth_mode = mode;
-    config_.auth_token = auth_token;
-    if (!is_ready() || !transport_) return false;
-    wire_v2::frame f;
-    f.flags = negotiated_intern_ ? wire_v2::kFlagIntern : 0;
-    f.req_id = next_req_id();
-    f.message = wire_v2::msg_auth_refresh{
-        mode,
-        mode == wire_v2::auth_mode::transport_managed ? std::string{} : auth_token
-    };
-    send_wire_frame(f);
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        config_.auth_mode = mode;
+        config_.auth_token = auth_token;
+        if (!is_ready() || !transport_) return false;
+        wire_v2::frame f;
+        f.flags = negotiated_intern_ ? wire_v2::kFlagIntern : 0;
+        f.req_id = next_req_id();
+        f.message = wire_v2::msg_auth_refresh{
+            mode,
+            mode == wire_v2::auth_mode::transport_managed ? std::string{} : auth_token
+        };
+        send_wire_frame(f);
+    }
     // Retry any pending outbox rows that were held by an AUTH NACK
+    // (mutex_ released first: lock order is exclusive txn -> mutex_).
     upload_pending();
     return true;
 }
@@ -2061,12 +2126,11 @@ void synchronizer_v2::send_subscribe_for_scopes(const std::vector<std::string>& 
 }
 
 void synchronizer_v2::on_transport_open() {
-    std::optional<sync_exclusive_txn> sx;
-    if (!db_.is_in_transaction() || db_.exclusive_writer_is_current_thread()) sx.emplace(db_);
+    // May run synchronously under mutex_ (from connect()), so never touch the
+    // DB here: in-flight claims are released by the next claim's exclusive txn.
+    release_in_flight_pending_.store(true, std::memory_order_release);
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     active_bootstraps_.clear();
-    outbox_v2::release_in_flight(db_);
-    if (sx) sx->commit();
     send_hello();
 }
 
@@ -2130,16 +2194,11 @@ void synchronizer_v2::on_transport_error(const std::string& err) {
 }
 
 void synchronizer_v2::on_transport_close(int /*code*/, const std::string& /*reason*/) {
-    std::optional<sync_exclusive_txn> sx;
-    if (!db_.is_closed() && (!db_.is_in_transaction() || db_.exclusive_writer_is_current_thread())) {
-        try { sx.emplace(db_); } catch (...) {}
-    }
+    // May run synchronously under mutex_ (from disconnect()): defer the
+    // in-flight release to the next claim's exclusive txn (no DB access here).
+    release_in_flight_pending_.store(true, std::memory_order_release);
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     active_bootstraps_.clear();
-    if (!db_.is_closed()) {
-        outbox_v2::release_in_flight(db_);
-    }
-    if (sx) sx->commit();
     if (state() != sync_v2_state::closing && state() != sync_v2_state::closed) {
         set_state(sync_v2_state::disconnected);
     }
@@ -2187,7 +2246,7 @@ void synchronizer_v2::handle_sub_ack(const wire_v2::msg_sub_ack& msg) {
     for (const auto& entry : msg.scopes) {
         {
             sync_exclusive_txn sx(db_);
-            std::lock_guard<std::recursive_mutex> lock(mutex_);
+            std::unique_lock<std::recursive_mutex> lock(mutex_);
             scope_record rec = read_scope_record(db_, entry.scope_key)
                 .value_or(scope_record{entry.scope_key, 0, scope_state::unsubscribed, 0.0, false});
             rec.last_accessed_at = now_unix_seconds();
@@ -2210,7 +2269,9 @@ void synchronizer_v2::handle_sub_ack(const wire_v2::msg_sub_ack& msg) {
                     break;
             }
             upsert_scope_record(db_, rec);
+            lock.unlock();  // never drain/nudge while holding mutex_ (lock order: exclusive -> mutex_)
             sx.commit();
+            lock.lock();
         }
         if (cb) cb(entry.scope_key, entry.status, entry.watermark_seq, entry.error_message);
     }
@@ -2250,7 +2311,7 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
     std::vector<std::pair<uint64_t, size_t>> replayed_streams;
     {
         sync_exclusive_txn txn(db_);
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        std::unique_lock<std::recursive_mutex> lock(mutex_);
         auto it = active_bootstraps_.find(msg.scope_key);
         if (it == active_bootstraps_.end()) {
             throw wire_v2::wire_error("BOOTSTRAP_END received without BOOTSTRAP_BEGIN for scope: " + msg.scope_key);
@@ -2472,7 +2533,9 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
             }
         }
 
+        lock.unlock();  // never drain/nudge while holding mutex_ (lock order: exclusive -> mutex_)
         txn.commit();
+        lock.lock();
     }
 
     on_bootstrap_complete_fn bcb;
@@ -2494,7 +2557,7 @@ void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
     size_t applied_count = 0;
     {
         sync_exclusive_txn txn(db_);
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        std::unique_lock<std::recursive_mutex> lock(mutex_);
         clock_->observe_remote(msg.tx_hlc);
 
         // If a bootstrap is currently in flight for this scope, buffer live
@@ -2536,7 +2599,9 @@ void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
         rec.last_accessed_at = now_unix_seconds();
         upsert_scope_record(db_, rec);
 
+        lock.unlock();  // never drain/nudge while holding mutex_ (lock order: exclusive -> mutex_)
         txn.commit();
+        lock.lock();
     }
 
     on_stream_tx_fn cb;
@@ -2550,7 +2615,7 @@ void synchronizer_v2::handle_stream_tx(const wire_v2::msg_stream_tx& msg) {
 void synchronizer_v2::handle_ack(const wire_v2::msg_ack& msg) {
     {
         sync_exclusive_txn txn(db_);
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        std::unique_lock<std::recursive_mutex> lock(mutex_);
         clock_->observe_remote(msg.server_hlc);
 
         // Immediately truncate outbox rows <= acked_tx_id for this scope (0 rows at rest on ACK!)
@@ -2569,7 +2634,9 @@ void synchronizer_v2::handle_ack(const wire_v2::msg_ack& msg) {
             rec.last_accessed_at = now_unix_seconds();
             upsert_scope_record(db_, rec);
         }
+        lock.unlock();  // never drain/nudge while holding mutex_ (lock order: exclusive -> mutex_)
         txn.commit();
+        lock.lock();
     }
 
     on_ack_fn cb;
@@ -2586,7 +2653,7 @@ void synchronizer_v2::handle_ack(const wire_v2::msg_ack& msg) {
 void synchronizer_v2::handle_nack(const wire_v2::msg_nack& msg) {
     {
         sync_exclusive_txn txn(db_);
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        std::unique_lock<std::recursive_mutex> lock(mutex_);
         switch (msg.code) {
             case wire_v2::nack_code::transient:
             case wire_v2::nack_code::auth:
@@ -2600,7 +2667,9 @@ void synchronizer_v2::handle_nack(const wire_v2::msg_nack& msg) {
                 outbox_v2::drop_tx(db_, msg.scope_key, static_cast<int64_t>(msg.tx_id));
                 break;
         }
+        lock.unlock();  // never drain/nudge while holding mutex_ (lock order: exclusive -> mutex_)
         txn.commit();
+        lock.lock();
     }
 
     on_nack_fn cb;
@@ -2615,7 +2684,7 @@ void synchronizer_v2::handle_scope_revoked(const wire_v2::msg_scope_revoked& msg
     {
         lattice_db::sync_v2_capture_suppress_guard suppress_capture;
         sync_exclusive_txn txn(db_);
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        std::unique_lock<std::recursive_mutex> lock(mutex_);
         desired_scopes_.erase(msg.scope_key);
         active_bootstraps_.erase(msg.scope_key);
 
@@ -2656,7 +2725,9 @@ void synchronizer_v2::handle_scope_revoked(const wire_v2::msg_scope_revoked& msg
             }
         }
 
+        lock.unlock();  // never drain/nudge while holding mutex_ (lock order: exclusive -> mutex_)
         txn.commit();
+        lock.lock();
     }
 
     on_scope_revoked_fn cb;

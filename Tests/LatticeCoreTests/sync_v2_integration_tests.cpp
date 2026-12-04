@@ -15,6 +15,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <future>
 #include <vector>
 
 namespace {
@@ -89,6 +90,7 @@ public:
     lattice::transport_state state() const override { return state_; }
 
     void send(const lattice::transport_message& message) override {
+        std::lock_guard<std::mutex> lock(send_mutex_);
         sent_frames.push_back(message.data);
     }
 
@@ -113,6 +115,7 @@ public:
     std::vector<std::vector<uint8_t>> sent_frames;
 
 private:
+    std::mutex send_mutex_;
     lattice::transport_state state_ = lattice::transport_state::closed;
     on_open_handler on_open_;
     on_message_handler on_message_;
@@ -1808,6 +1811,91 @@ TEST(SyncV2Integration, ConcurrentUserTransactionNeverLeaksUncommittedUploadsOrD
     const auto uploads = collect_upload_txs(*transport, sent_before_commit);
     ASSERT_EQ(uploads.size(), 1u);
     EXPECT_EQ(uploads[0].scope_key, "scope:mt");
+}
+
+TEST(SyncV2Integration, ConcurrentPublicApiVsInboundFramesNeverDeadlocks) {
+    TempDir tmp("sync_v2_mt_lock_order");
+    lattice::configuration cfg(tmp.file("lockorder.db"));
+    cfg.local_history = lattice::local_history_config::bounded_header_ring(64);
+    lattice::lattice_db owner_db(cfg);
+    owner_db.ensure_vec0_table("IntSyncNote", "embedding", 4);
+
+    auto schema = make_int_note_schema();
+    auto transport_owner = std::make_unique<MockSyncV2Transport>();
+    auto* transport = transport_owner.get();
+    lattice::sync_v2_config sync_cfg;
+    sync_cfg.websocket_url = "wss://sync.example.test/v2";
+    sync_cfg.client_id = "lock-order-client";
+    sync_cfg.initial_scopes = {"scope:lo"};
+    lattice::synchronizer_v2 sync(owner_db, schema, sync_cfg, std::move(transport_owner));
+    std::atomic<int> errors{0};
+    sync.set_on_error([&](const std::string&) { errors.fetch_add(1); });
+    sync.connect();
+    transport->deliver_from_server(make_hello_ack(schema, lattice::pack_hlc(1735689600000ULL, 1)));
+    ASSERT_TRUE(sync.is_ready());
+
+    constexpr int kIters = 60;
+    // Thread A: public APIs (subscribe/unsubscribe/refresh_auth/enqueue_local_tx/local writes + explicit txns).
+    auto api_future = std::async(std::launch::async, [&] {
+        for (int i = 0; i < kIters; ++i) {
+            const std::string sk = "scope:burst-" + std::to_string(i % 5);
+            sync.subscribe({sk});
+            sync.refresh_auth(lattice::wire_v2::auth_mode::bearer, "tok-" + std::to_string(i));
+            owner_db.db().begin_transaction();
+            owner_db.scoped("scope:lo").add(IntSyncNote{
+                "Local-" + std::to_string(i), "b", pack_floats({1.0f, 0.0f, 0.0f, 0.0f}), {1.0, 2.0, 1.0, 2.0}
+            });
+            if (i % 3 == 0) owner_db.db().rollback(); else owner_db.db().commit();
+            sync.enqueue_local_tx("scope:lo", {make_note_insert(
+                schema, l_uuid::generate(), lattice::pack_hlc(1735689600000ULL + 10 + i, 1), 1u,
+                "Enq", "e", {0.0f, 0.0f, 0.0f, 1.0f}, {1.0, 2.0, 1.0, 2.0})});
+            sync.unsubscribe({sk});
+        }
+    });
+    // Thread B: transport delivering SUB_ACK / STREAM_TX / ACK concurrently.
+    auto transport_future = std::async(std::launch::async, [&] {
+        for (int i = 0; i < kIters; ++i) {
+            {
+                lattice::wire_v2::frame f;
+                f.flags = lattice::wire_v2::kFlagIntern;
+                lattice::wire_v2::msg_sub_ack ack;
+                ack.scopes.push_back({"scope:burst-" + std::to_string(i % 5),
+                                      lattice::wire_v2::sub_status::stream, 0, ""});
+                f.message = std::move(ack);
+                transport->deliver_from_server(f);
+            }
+            {
+                lattice::wire_v2::frame f;
+                f.flags = lattice::wire_v2::kFlagIntern;
+                f.message = lattice::wire_v2::msg_stream_tx{
+                    "scope:lo", static_cast<uint64_t>(i + 1),
+                    lattice::pack_hlc(1735689601000ULL + i, 1), 555u,
+                    {make_note_insert(schema, l_uuid::generate(), lattice::pack_hlc(1735689601000ULL + i, 1), 555u,
+                                      "Remote", "r", {0.0f, 1.0f, 0.0f, 0.0f}, {3.0, 4.0, 3.0, 4.0})}};
+                transport->deliver_from_server(f);
+            }
+            {
+                lattice::wire_v2::frame f;
+                f.flags = lattice::wire_v2::kFlagIntern;
+                f.message = lattice::wire_v2::msg_ack{
+                    static_cast<uint64_t>(i), "scope:lo", 0, lattice::pack_hlc(1735689602000ULL + i, 1)};
+                transport->deliver_from_server(f);
+            }
+        }
+    });
+
+    ASSERT_EQ(api_future.wait_for(std::chrono::seconds(60)), std::future_status::ready)
+        << "public API thread deadlocked against inbound frames";
+    ASSERT_EQ(transport_future.wait_for(std::chrono::seconds(60)), std::future_status::ready)
+        << "transport thread deadlocked against public APIs";
+    api_future.get();
+    transport_future.get();
+    EXPECT_EQ(errors.load(), 0);
+    EXPECT_EQ(scalar_int(owner_db.db(), "SELECT COUNT(*) FROM IntSyncNote WHERE title = 'Remote'"), kIters)
+        << "every inbound STREAM_TX must apply (none dropped)";
+    auto rec = sync.get_scope_record("scope:lo");
+    ASSERT_TRUE(rec.has_value());
+    EXPECT_EQ(rec->watermark_seq, static_cast<uint64_t>(kIters));
 }
 
 TEST(SyncV2Integration, ReservedColIdZeroScopeKeyInBootstrapScopeEnterAndUpdateColumns) {

@@ -400,6 +400,9 @@ private:
 
     std::atomic<sync_v2_state> state_{sync_v2_state::disconnected};
     std::atomic<uint8_t> req_id_seq_{0};
+    // Deferred `_lattice_sync_outbox_v2.in_flight` reset, consumed by the next
+    // claim inside its exclusive transaction (set on open/close/disconnect).
+    std::atomic<bool> release_in_flight_pending_{true};
     size_t negotiated_max_frame_bytes_ = wire_v2::kMaxUncompressedFrameBytes;
     bool negotiated_zstd_ = false;
     bool negotiated_intern_ = true;

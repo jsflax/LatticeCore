@@ -1251,20 +1251,34 @@ void database::end_exclusive_writer_transaction(bool commit_txn) {
     if (exclusive_owner_.load(std::memory_order_acquire) != std::this_thread::get_id()) {
         throw db_error("exclusive writer transaction not owned by this thread");
     }
-    if (commit_txn) {
-        // Release before COMMIT so inline observer callbacks delivered from the
-        // COMMIT statement tail may synchronously hand work to other threads.
+    if (sqlite3_get_autocommit(db_) != 0) {
+        // Already settled (e.g. SQLite auto-rolled back on an error).
         release_exclusive_writer();
-        commit();
+        drain_if_settled();
         return;
     }
-    try {
-        if (sqlite3_get_autocommit(db_) == 0) rollback();
-    } catch (...) {
-        release_exclusive_writer();
-        throw;
+    // Settle COMMIT/ROLLBACK and seal while still the exclusive owner, so no
+    // foreign statement can observe or join the still-open transaction; then
+    // release before delivering observers (they may hand work to other threads).
+    const int rc = sqlite3_exec(db_, commit_txn ? "COMMIT" : "ROLLBACK", nullptr, nullptr, nullptr);
+    if (rc != SQLITE_OK && sqlite3_get_autocommit(db_) == 0) {
+        // Transaction still open: keep ownership so the caller can roll back.
+        throw db_error(std::string(commit_txn ? "Failed to commit" : "Failed to roll back") +
+                       " exclusive writer transaction: " + sqlite3_errmsg(db_));
     }
+    {
+        auto* mutex = sqlite3_db_mutex(db_);
+        sqlite3_mutex_enter(mutex);
+        seal_if_settled_locked();
+        sqlite3_mutex_leave(mutex);
+    }
+    const std::string error = rc == SQLITE_OK ? std::string{} : std::string(sqlite3_errmsg(db_));
     release_exclusive_writer();
+    drain_if_settled();
+    if (rc != SQLITE_OK) {
+        throw db_error(std::string(commit_txn ? "Failed to commit" : "Failed to roll back") +
+                       " exclusive writer transaction: " + error);
+    }
 }
 
 // Transaction RAII guard

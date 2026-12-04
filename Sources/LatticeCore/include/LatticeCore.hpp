@@ -36,5 +36,8 @@
 #include "lattice/network.hpp"
 #include "lattice/sync.hpp"
 #include "lattice/lattice.hpp"
+#include "lattice/hlc.hpp"
+#include "lattice/wire_v2.hpp"
+#include "lattice/sync_v2.hpp"
 
 #endif // __cplusplus

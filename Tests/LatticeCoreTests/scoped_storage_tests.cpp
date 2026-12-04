@@ -868,6 +868,11 @@ TEST(ScopedStorage, BoundedHeaderRingOverrunRefreshesOmittedObservedTables) {
     owner_cfg.local_history = lattice::local_history_config::bounded_header_ring(kRingCap);
     lattice::lattice_db owner(owner_cfg);
 
+    // Stop background OS notifier listener so we drive handle_cross_process_notification deterministically
+    if (auto* notifier = lattice::instance_registry::instance().get_or_create_notifier(tmp.str())) {
+        notifier->stop_listening();
+    }
+
     // Seed an initial row so both tables exist and cursor starts past setup
     owner.scoped("room:overrun").add(TestPerson{"Seed", 1, std::nullopt});
     owner.scoped("room:keep").add(ScopedChild{"SeedChild"});

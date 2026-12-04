@@ -1,8 +1,10 @@
 #include "lattice/sync_v2.hpp"
+#include "lattice/lattice.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -1502,6 +1504,14 @@ synchronizer_v2::synchronizer_v2(database& db,
     }
 }
 
+synchronizer_v2::synchronizer_v2(lattice_db& owner,
+                                 schema_intern_map schema,
+                                 sync_v2_config config,
+                                 std::unique_ptr<sync_transport> transport)
+    : synchronizer_v2(owner.db(), std::move(schema), std::move(config), std::move(transport)) {
+    owner_db_ = &owner;
+}
+
 synchronizer_v2::~synchronizer_v2() {
     disconnect();
     if (transport_) {
@@ -1621,13 +1631,22 @@ void synchronizer_v2::unsubscribe(const std::vector<std::string>& scope_keys) {
     }
 }
 
-void synchronizer_v2::evict_scope(const std::string& scope_key) {
+void synchronizer_v2::cancel_scope_for_eviction(const std::string& scope_key) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (desired_scopes_.count(scope_key)) {
         unsubscribe({scope_key});
     }
     active_bootstraps_.erase(scope_key);
-    sync_v2_applier::evict_scope_local(db_, schema_, scope_key);
+}
+
+void synchronizer_v2::evict_scope(const std::string& scope_key) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    cancel_scope_for_eviction(scope_key);
+    if (owner_db_) {
+        owner_db_->evict_scope(scope_key);
+    } else {
+        sync_v2_applier::evict_scope_local(db_, schema_, scope_key);
+    }
 }
 
 std::optional<scope_record> synchronizer_v2::get_scope_record(const std::string& scope_key) {
@@ -1971,15 +1990,166 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
                              return a.scope_seq < b.scope_seq;
                          });
 
+        // Collect all model tables affected by this bootstrap (tables holding
+        // pre-existing rows in `buf.scope_key`, plus any model/parent tables
+        // referenced by snapshot, buffered STREAM_TX, or pending local overlay)
+        // so we can emit exactly ONE compact header-ring wake row per affected
+        // table instead of N per-row AuditLog writes.
+        std::set<std::string> affected_model_tables;
+        auto record_affected_table = [&](const sync_v2_table_schema* tbl) {
+            if (!tbl) return;
+            if (tbl->kind == wire_v2::table_kind::model) {
+                affected_model_tables.insert(tbl->name);
+            } else if (!tbl->lhs_table.empty()) {
+                affected_model_tables.insert(tbl->lhs_table);
+            } else if (!tbl->name.empty() && tbl->name[0] == '_' && db_.table_exists("_lattice_meta")) {
+                auto meta_rows = db_.query(
+                    "SELECT value FROM _lattice_meta WHERE key = ?",
+                    {"internal_table:" + tbl->name});
+                if (!meta_rows.empty()) {
+                    if (const auto* val = std::get_if<std::string>(&meta_rows[0].at("value"))) {
+                        size_t pos = 0;
+                        while (pos < val->size()) {
+                            const auto semi = val->find(';', pos);
+                            const auto seg = (semi == std::string::npos)
+                                ? val->substr(pos)
+                                : val->substr(pos, semi - pos);
+                            const auto colon = seg.find(':');
+                            const std::string parent = (colon == std::string::npos)
+                                ? seg
+                                : seg.substr(0, colon);
+                            if (!parent.empty()) affected_model_tables.insert(parent);
+                            pos = (semi == std::string::npos) ? val->size() : semi + 1;
+                        }
+                    }
+                }
+            }
+        };
+        std::function<void(const wire_v2::instruction&, bool)> collect_instr_tables;
+        collect_instr_tables = [&](const wire_v2::instruction& instr, bool server_ids) {
+            using namespace wire_v2;
+            auto lookup = [&](uint64_t tid) -> const sync_v2_table_schema* {
+                return server_ids ? schema_.table_by_server_id(tid) : schema_.table_by_local_id(tid);
+            };
+            switch (instr.opcode()) {
+                case instr_opcode::insert_object:
+                    record_affected_table(lookup(std::get<instr_insert_object>(instr.payload).table_id));
+                    break;
+                case instr_opcode::update_columns:
+                    record_affected_table(lookup(std::get<instr_update_columns>(instr.payload).table_id));
+                    break;
+                case instr_opcode::erase_object:
+                    record_affected_table(lookup(std::get<instr_erase_object>(instr.payload).table_id));
+                    break;
+                case instr_opcode::set_link:
+                    record_affected_table(lookup(std::get<instr_set_link>(instr.payload).link_table_id));
+                    break;
+                case instr_opcode::link_list_insert:
+                    record_affected_table(lookup(std::get<instr_link_list_insert>(instr.payload).link_table_id));
+                    break;
+                case instr_opcode::link_list_move:
+                    record_affected_table(lookup(std::get<instr_link_list_move>(instr.payload).link_table_id));
+                    break;
+                case instr_opcode::link_list_erase:
+                    record_affected_table(lookup(std::get<instr_link_list_erase>(instr.payload).link_table_id));
+                    break;
+                case instr_opcode::union_upsert:
+                    record_affected_table(lookup(std::get<instr_union_upsert>(instr.payload).union_table_id));
+                    break;
+                case instr_opcode::geo_list_replace:
+                    record_affected_table(lookup(std::get<instr_geo_list_replace>(instr.payload).geo_table_id));
+                    break;
+                case instr_opcode::scope_enter: {
+                    const auto& se = std::get<instr_scope_enter>(instr.payload);
+                    record_affected_table(lookup(se.table_id));
+                    for (const auto& sub : se.sub_instructions) {
+                        collect_instr_tables(sub, server_ids);
+                    }
+                    break;
+                }
+                case instr_opcode::scope_exit:
+                    record_affected_table(lookup(std::get<instr_scope_exit>(instr.payload).table_id));
+                    break;
+                case instr_opcode::assert_condition:
+                    break;
+            }
+        };
+
+        if (owner_db_) {
+            for (const auto& t : schema_.tables()) {
+                if (t.kind != wire_v2::table_kind::model || !db_.table_exists(t.name)) continue;
+                const auto cols = db_.get_table_info(t.name);
+                if (!cols.count("scopeKey")) continue;
+                auto existing = db_.query(
+                    "SELECT 1 FROM " + quote_ident(t.name) + " WHERE scopeKey = ? LIMIT 1",
+                    {buf.scope_key});
+                if (!existing.empty()) {
+                    affected_model_tables.insert(t.name);
+                }
+            }
+            for (const auto& instr : buf.instructions) {
+                collect_instr_tables(instr, true);
+            }
+            for (const auto& stx : buf.buffered_stream_txs) {
+                if (stx.scope_seq <= buf.watermark_seq) continue;
+                for (const auto& instr : stx.instructions) {
+                    collect_instr_tables(instr, true);
+                }
+            }
+        }
+
         // Atomic scope replacement inside ONE SQLite transaction:
-        // 1. Evict stale local rows for this scope (outbox-suppressed).
-        // 2. Apply all staged snapshot instructions.
-        // 3. Replay any buffered STREAM_TX with scope_seq > snapshot watermark.
-        // 4. Re-overlay any pending local outbox instructions for this scope so
+        // 1. Suppress per-row AuditLog triggers (`_SyncControl.disabled = 1`)
+        //    so bulk snapshot apply never overflows `bounded_header_ring`.
+        // 2. Evict stale local rows for this scope (outbox-suppressed; delegates
+        //    to `lattice_db::evict_scope` when owned so FTS5/vec0/R*Tree/unions
+        //    and HLC meta clean up with zero orphans).
+        // 3. Apply all staged snapshot instructions.
+        // 4. Replay any buffered STREAM_TX with scope_seq > snapshot watermark.
+        // 5. Re-overlay any pending local outbox instructions for this scope so
         //    un-ACKed offline local edits merge cleanly on top of the snapshot via HLC.
-        // 5. Persist final contiguous watermark_seq and mark scope active.
+        // 6. Persist final contiguous watermark_seq and mark scope active.
+        // 7. Restore `_SyncControl.disabled` and emit ONE compact header-ring
+        //    wake row per affected model table for cross-process observers.
+        struct sync_control_suppress_guard {
+            database& db;
+            bool active = false;
+            int64_t prev_disabled = 0;
+
+            sync_control_suppress_guard(database& d, bool enable) : db(d) {
+                if (!enable || !db.table_exists("_SyncControl")) return;
+                auto rows = db.query("SELECT disabled FROM main._SyncControl WHERE id = 1");
+                if (!rows.empty()) {
+                    if (const auto* v = std::get_if<int64_t>(&rows[0].at("disabled"))) {
+                        prev_disabled = *v;
+                    }
+                }
+                db.execute("UPDATE main._SyncControl SET disabled = 1 WHERE id = 1");
+                active = true;
+            }
+
+            void restore() {
+                if (!active) return;
+                active = false;
+                db.execute("UPDATE main._SyncControl SET disabled = ? WHERE id = 1", {prev_disabled});
+            }
+
+            ~sync_control_suppress_guard() {
+                if (active) {
+                    try {
+                        db.execute("UPDATE main._SyncControl SET disabled = ? WHERE id = 1", {prev_disabled});
+                    } catch (...) {}
+                }
+            }
+        };
+
         transaction txn(db_);
-        sync_v2_applier::evict_scope_local(db_, schema_, buf.scope_key);
+        sync_control_suppress_guard suppress(db_, owner_db_ != nullptr);
+        if (owner_db_) {
+            owner_db_->evict_scope(buf.scope_key);
+        } else {
+            sync_v2_applier::evict_scope_local(db_, schema_, buf.scope_key);
+        }
         applied_count = sync_v2_applier::apply_batch(db_, schema_, buf.scope_key, buf.instructions, true);
 
         final_watermark = buf.watermark_seq;
@@ -1995,6 +2165,11 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
 
         const auto pending_local = outbox_v2::read_all(db_, buf.scope_key);
         for (const auto& pending : pending_local) {
+            if (owner_db_) {
+                for (const auto& instr : pending.instructions) {
+                    collect_instr_tables(instr, false);
+                }
+            }
             sync_v2_applier::apply_batch(db_, schema_, buf.scope_key, pending.instructions, false);
         }
 
@@ -2004,6 +2179,20 @@ void synchronizer_v2::handle_bootstrap_end(const wire_v2::msg_bootstrap_end& msg
         rec.state = scope_state::active;
         rec.last_accessed_at = now_unix_seconds();
         upsert_scope_record(db_, rec);
+
+        suppress.restore();
+
+        if (owner_db_ &&
+            owner_db_->config().local_history.mode != local_history_mode::none &&
+            db_.table_exists("AuditLog")) {
+            for (const auto& model_table : affected_model_tables) {
+                db_.execute(
+                    "INSERT INTO AuditLog(tableName, operation, rowId, globalRowId, "
+                    "changedFields, changedFieldsNames, isFromRemote, isSynchronized) "
+                    "VALUES (?, 'UPDATE', 0, '', '{}', '', 1, 1)",
+                    {model_table});
+            }
+        }
 
         txn.commit();
     }
@@ -2131,9 +2320,15 @@ void synchronizer_v2::handle_scope_revoked(const wire_v2::msg_scope_revoked& msg
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         desired_scopes_.erase(msg.scope_key);
         active_bootstraps_.erase(msg.scope_key);
-        sync_v2_applier::evict_scope_local(db_, schema_, msg.scope_key);
+        transaction txn(db_);
+        if (owner_db_) {
+            owner_db_->evict_scope(msg.scope_key);
+        } else {
+            sync_v2_applier::evict_scope_local(db_, schema_, msg.scope_key);
+        }
         // Drop any pending outbox rows for revoked scope
         db_.execute("DELETE FROM _lattice_sync_outbox_v2 WHERE scope_key = ?", {msg.scope_key});
+        txn.commit();
     }
 
     on_scope_revoked_fn cb;

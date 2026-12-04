@@ -537,6 +537,20 @@ struct swift_configuration : public configuration {
     void set_sync_checkpoint_truncate_interval_ms(int32_t v) { if (v >= 0) tuning.checkpoint_truncate_interval_ms = static_cast<int>(v); }
     void set_sync_use_upload_floor(bool v) { tuning.use_upload_floor = v; }
 
+    // LocalHistoryMode (Epoch 10 / 4.0.0):
+    // mode: 0 = none, 1 = bounded_header_ring, 2 = full_audit_log.
+    void set_local_history_mode(int32_t mode,
+                                int64_t max_rows = local_history_config::kDefaultRingMaxRows) {
+        if (mode == static_cast<int32_t>(local_history_mode::none)) {
+            local_history = local_history_config::none();
+        } else if (mode == static_cast<int32_t>(local_history_mode::bounded_header_ring)) {
+            local_history = local_history_config::bounded_header_ring(
+                max_rows > 0 ? max_rows : local_history_config::kDefaultRingMaxRows);
+        } else {
+            local_history = local_history_config::full_audit_log();
+        }
+    }
+
 
 private:
     std::function<void(const std::string& table_name,
@@ -555,6 +569,32 @@ struct swift_sync_receive_result {
     OptionalString error;
 };
 
+/// Plain value configuration for Sync v2 across the Swift/C++ boundary.
+struct swift_sync_v2_config {
+    std::string wss_endpoint;
+    int32_t auth_mode = 0;  // 0 = bearer, 1 = transport_managed
+    std::string auth_token;
+    std::string client_id;
+    uint32_t actor_hash = 0;
+    ByteVector schema_digest;
+    std::string pinned_server_certificate_sha256;
+    uint32_t max_frame_bytes = 0;  // 0 => default 4 MiB
+    bool enable_zstd = false;
+    bool enable_intern = true;
+    bool auto_reconnect = true;
+};
+
+/// Plain value snapshot of a `_lattice_scopes` row.
+struct swift_scope_status {
+    std::string scope_key;
+    uint64_t watermark_seq = 0;
+    int32_t state = 0;  // 0=unsubscribed, 1=subscribing, 2=bootstrapping, 3=active, 4=denied
+    double last_accessed_at = 0.0;
+    bool pinned = false;
+};
+
+using ScopeStatusVector = std::vector<swift_scope_status>;
+
 class swift_lattice : public lattice_db {
 public:
     // Construct with full configuration (including optional sync)
@@ -567,6 +607,7 @@ public:
     // Construct with swift_configuration (includes row migration callback)
     swift_lattice(const swift_configuration& config, const SchemaVector& schemas);
     swift_lattice(swift_configuration&& config, const SchemaVector& schemas);
+    ~swift_lattice();
 
     // Get properties for a table (used when hydrating objects)
     const SwiftSchema* get_properties_for_table(const std::string& table_name) const {
@@ -714,6 +755,28 @@ private:
     // Background vec0 gap healing dispatched after open (off the open path).
     std::future<void> vec0_reconcile_future_;
 
+    // Scoped table observers (token -> notification_token); cleared before db close/dtor.
+    mutable std::mutex scoped_observers_mutex_;
+    std::unordered_map<uint64_t, notification_token> scoped_observers_;
+    std::atomic<uint64_t> next_scoped_observer_id_{1};
+
+    // Sync v2 engine + observer/callback ownership (shared by Swift SDK and LatticeCAPI).
+    struct sync_v2_ephemeral_observer_entry {
+        uint64_t token = 0;
+        std::function<void(const wire_v2::msg_ephemeral_delta&)> deliver;
+    };
+    mutable std::mutex sync_v2_mutex_;
+    std::shared_ptr<synchronizer_v2> sync_v2_;
+    std::vector<sync_v2_ephemeral_observer_entry> sync_v2_ephemeral_observers_;
+    std::atomic<uint64_t> next_sync_v2_ephemeral_token_{1};
+    std::function<void(::lattice::sync_v2_state)> sync_v2_on_state_change_;
+    std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> sync_v2_on_scope_state_;
+    std::function<void(const std::string&)> sync_v2_on_error_;
+
+    std::shared_ptr<synchronizer_v2> snapshot_sync_v2() const;
+    schema_intern_map build_sync_v2_schema_map();
+    void teardown_sync_v2_and_scoped_observers() noexcept;
+
     void ensure_swift_tables(const SchemaVector& schemas);
     /// Fingerprint of the Swift-declared schemas covering every DDL-driving
     /// attribute (properties, constraints, unions). See kLatticeSchemaFormatEpoch.
@@ -736,6 +799,9 @@ public:
     void add(dynamic_object& obj);
     void add_in_scope(dynamic_object& obj, const std::string& scope_key);
     void add_preserving_global_id(dynamic_object& obj, const std::string& preserved_global_id);
+    void add_preserving_global_id_in_scope(dynamic_object& obj,
+                                           const std::string& preserved_global_id,
+                                           const std::string& scope_key);
     void add(const dynamic_object_ref& ref) {
         add(*ref.impl_);
     }
@@ -743,6 +809,15 @@ public:
              cxx_error& err) {
         try {
             add(*ref.impl_);
+        } catch (std::exception& e) {
+            err = e;
+        }
+    }
+    void add_in_scope(const dynamic_object_ref& ref,
+                      const std::string& scope_key,
+                      cxx_error& err) {
+        try {
+            add_in_scope(*ref.impl_, scope_key);
         } catch (std::exception& e) {
             err = e;
         }
@@ -761,14 +836,87 @@ public:
             err = e;
         }
     }
+    void add_preserving_global_id_in_scope(const dynamic_object_ref& ref,
+                                           const std::string& preserved_global_id,
+                                           const std::string& scope_key,
+                                           cxx_error& err) {
+        try {
+            add_preserving_global_id_in_scope(*ref.impl_, preserved_global_id, scope_key);
+        } catch (std::exception& e) {
+            err = e;
+        }
+    }
 
     void add_bulk(std::vector<dynamic_object>& objects);
     void add_bulk(std::vector<dynamic_object*>& objects);
 #if LATTICE_HAS_FRT
     void add_bulk(std::vector<dynamic_object_ref*>& objects);
+    void add_bulk_in_scope(std::vector<dynamic_object_ref*>& objects, const std::string& scope_key);
 #else
     void add_bulk(std::vector<dynamic_object_ref>& objects);
+    void add_bulk_in_scope(std::vector<dynamic_object_ref>& objects, const std::string& scope_key);
 #endif
+
+    // Scoped eviction & touch (unsubscribes active Sync v2 scope before evicting locally)
+    evict_scope_result evict_scope(const std::string& scope_key);
+    void touch_scope(const std::string& scope_key) { lattice_db::touch_scope(scope_key); }
+
+    // Scoped table observer (backed by `scoped(scope_key).add_table_observer`)
+    uint64_t add_scoped_table_observer(const std::string& scope_key,
+                                       const std::string& table_name,
+                                       void* context,
+                                       void (*callback)(void* ctx,
+                                                        const char* const* operations,
+                                                        const int64_t* row_ids,
+                                                        const char* const* global_row_ids,
+                                                        size_t count),
+                                       void (*destroy)(void*) = nullptr);
+    void remove_scoped_table_observer(uint64_t token);
+
+    // Sync v2 lifecycle & scope management (shared owner for Swift SDK and LatticeCAPI)
+    bool enable_sync_v2(const swift_sync_v2_config& cfg);
+    void disable_sync_v2();
+    int32_t sync_v2_state() const;
+    bool is_sync_v2_connected() const;
+    bool sync_v2_subscribe(const std::vector<std::string>& scope_keys);
+    bool sync_v2_unsubscribe(const std::vector<std::string>& scope_keys);
+    bool sync_v2_send_ephemeral(const std::string& scope_key,
+                                const std::string& stream_id_uuid,
+                                uint64_t seq,
+                                const ByteVector& payload);
+    bool sync_v2_send_ephemeral_raw(const std::string& scope_key,
+                                    const uuid_t& stream_id,
+                                    uint64_t seq,
+                                    const ByteVector& payload);
+    uint64_t sync_v2_add_ephemeral_observer(
+        void* context,
+        void (*callback)(void* ctx,
+                         const char* scope_key,
+                         const char* stream_id,
+                         uint64_t seq,
+                         const uint8_t* payload,
+                         size_t len),
+        void (*destroy)(void*) = nullptr);
+    uint64_t sync_v2_add_ephemeral_observer_fn(
+        std::function<void(const wire_v2::msg_ephemeral_delta&)> fn);
+    void sync_v2_remove_ephemeral_observer(uint64_t token);
+    bool sync_v2_refresh_auth(int32_t auth_mode, const std::string& auth_token);
+    swift_scope_status sync_v2_get_scope_status(const std::string& scope_key);
+    std::vector<swift_scope_status> sync_v2_list_scopes();
+    bool sync_v2_set_scope_pinned(const std::string& scope_key, bool pinned);
+    void sync_v2_set_on_state_change(void* context,
+                                     void (*callback)(void* ctx, int32_t state),
+                                     void (*destroy)(void*) = nullptr);
+    void sync_v2_set_on_scope_state(void* context,
+                                    void (*callback)(void* ctx,
+                                                     const char* scope_key,
+                                                     int32_t status,
+                                                     uint64_t watermark_seq,
+                                                     const char* error_message),
+                                    void (*destroy)(void*) = nullptr);
+    void sync_v2_set_on_error(void* context,
+                              void (*callback)(void* ctx, const char* error, int64_t len),
+                              void (*destroy)(void*) = nullptr);
     
     // Bulk add with schema from the first object instance
     std::vector<managed<swift_dynamic_object>> add_bulk(std::vector<swift_dynamic_object>&& objects) {
@@ -2553,59 +2701,56 @@ public:
             }
 
             // Build CTE: UNION ALL across all schemas' vec tables.
-            // MATCH retrieves IVF candidates with L2 distance. If the requested
-            // metric is not L2, we re-score using the actual distance function.
-            // WHERE filters are applied as post-filtering on candidates.
-            // Oversample by 2x when filtering to compensate for post-filter loss.
-            // When re-scoring with a non-L2 metric, additionally oversample 4x:
-            // MATCH selects candidates by L2 distance, and the true top-k under
-            // the requested metric need not lie within the L2 top-k. The CTE
-            // then orders by the re-scored distance and truncates back to k.
-            bool needs_rescore = (distance_func != "vec_distance_L2");
-            int fetch_k = where_conditions.empty() ? vc.k : vc.k * 2;
-            if (needs_rescore) fetch_k *= 4;
-            // MATCH CTE: each schema's vec table is queried with MATCH, then
-            // JOINed to THAT SCHEMA's model table (not the UNION ALL view) to
-            // resolve gid → id and carry the distance through.
-            // One candidate row per DISTINCT memory: the same globalId can
-            // appear in several arms (hub + spoke replicas) — group to the
-            // best distance so the outer joins can't multiply result rows.
             //
-            // The KNN MATCH lives ALONE in an inner subquery whose LIMIT
-            // blocks flattening. With MATCH+k in the same SELECT as the
-            // model-table join and pre-filters, the planner is free to make
-            // the model table the outer loop (it will, when an arm's table
-            // is small) — and vec0's KNN driven as the inner side of a join
-            // returns garbage or nothing. Observed live: attached spokes
-            // vanished from filtered recalls while an unfiltered query
-            // returned them (plus duplicate rows with borrowed distances).
+            // When `where_conditions` is non-empty (e.g. ScopedLattice `scopeKey = ?`
+            // or a user filter or upstream candidate CTE), we MUST NOT pre-cap vec0
+            // MATCH at `fetch_k = vc.k * 2`: another scope or filtered-out population
+            // may hold > `2*k` closer vectors, starving the filtered result set.
+            // Instead, join each schema's vec0 table directly to its model table
+            // using `distance_func(v.embedding, query_blob)` (matching
+            // `lattice_db::knn_query_single`) and rank across all matching rows
+            // before `LIMIT vc.k`.
+            //
+            // When unfiltered, keep the standalone MATCH subquery whose LIMIT blocks
+            // join flattening so vec0's KNN index is never driven as the inner side
+            // of a join.
+            bool needs_rescore = (distance_func != "vec_distance_L2");
             sql << cte_name << " AS (SELECT gid, MIN(distance) AS distance FROM (";
-            for (size_t si = 0; si < vec_schemas.size(); ++si) {
-                if (si > 0) sql << " UNION ALL ";
-                sql << "SELECT m.globalId AS gid, "
-                    << (needs_rescore
-                        ? distance_func + "(k.embedding, " + query_blob + ")"
-                        : "k.distance")
-                    << " AS distance"
-                    << " FROM (SELECT global_id, embedding, distance"
-                    << " FROM " << vec_schemas[si] << "." << vec_table
-                    << " WHERE embedding MATCH " << query_blob
-                    << " ORDER BY distance LIMIT " << fetch_k << ") k"
-                    << " JOIN " << vec_schemas[si] << "." << table_name
-                    << " m ON m.globalId = k.global_id";
-                if (!where_conditions.empty()) {
-                    sql << " WHERE ";
+            if (!where_conditions.empty()) {
+                for (size_t si = 0; si < vec_schemas.size(); ++si) {
+                    if (si > 0) sql << " UNION ALL ";
+                    sql << "SELECT m.globalId AS gid, "
+                        << distance_func << "(v.embedding, " << query_blob << ") AS distance"
+                        << " FROM " << vec_schemas[si] << "." << vec_table << " v"
+                        << " JOIN " << vec_schemas[si] << "." << table_name
+                        << " m ON m.globalId = v.global_id"
+                        << " WHERE ";
                     for (size_t wi = 0; wi < where_conditions.size(); ++wi) {
                         if (wi > 0) sql << " AND ";
                         sql << where_conditions[wi];
                     }
                 }
+                sql << ") GROUP BY gid ORDER BY distance ASC LIMIT " << vc.k << "), ";
+            } else {
+                int fetch_k = needs_rescore ? vc.k * 4 : vc.k;
+                for (size_t si = 0; si < vec_schemas.size(); ++si) {
+                    if (si > 0) sql << " UNION ALL ";
+                    sql << "SELECT m.globalId AS gid, "
+                        << (needs_rescore
+                            ? distance_func + "(k.embedding, " + query_blob + ")"
+                            : "k.distance")
+                        << " AS distance"
+                        << " FROM (SELECT global_id, embedding, distance"
+                        << " FROM " << vec_schemas[si] << "." << vec_table
+                        << " WHERE embedding MATCH " << query_blob
+                        << " ORDER BY distance LIMIT " << fetch_k << ") k"
+                        << " JOIN " << vec_schemas[si] << "." << table_name
+                        << " m ON m.globalId = k.global_id";
+                }
+                sql << ") GROUP BY gid ORDER BY distance ASC";
+                if (needs_rescore) sql << " LIMIT " << vc.k;
+                sql << "), ";
             }
-            sql << ") GROUP BY gid ORDER BY distance ASC";
-            // Truncate the oversampled, re-scored candidate set back to the
-            // requested k so the constraint keeps its top-k semantics.
-            if (needs_rescore) sql << " LIMIT " << vc.k;
-            sql << "), ";
         }
 
         // ====================================================================
@@ -3287,6 +3432,8 @@ namespace detail {
         fp += std::to_string(config.required_existing_schema_version); fp += '|';
         fp += std::to_string(config.busy_timeout_ms); fp += '|';
         fp += std::to_string(config.audit_retention_seconds); fp += '|';
+        fp += std::to_string(static_cast<int>(config.local_history.mode)); fp += '|';
+        fp += std::to_string(config.local_history.max_rows); fp += '|';
         fp += std::to_string(static_cast<int>(config.sync_authentication_mode)); fp += '|';
         append_cache_string(fp, config.authorization_token);
         append_cache_string(fp, config.websocket_sync_identity);
@@ -3613,6 +3760,7 @@ template <typename ConfigT>
 
 // Out-of-line: defined after LatticeCache so evict() is visible.
 inline void swift_lattice::close() {
+    teardown_sync_v2_and_scoped_observers();
     detail::LatticeCache::instance().evict(this);
     lattice_db::close();
 }
@@ -3844,6 +3992,9 @@ public:
 
     // CRUD
     void add(const dynamic_object_ref& ref, cxx_error& err) const { impl().add(ref, err); }
+    void add_in_scope(const dynamic_object_ref& ref, const std::string& scope_key, cxx_error& err) const {
+        impl().add_in_scope(ref, scope_key, err);
+    }
     void add_preserving_global_id(const dynamic_object_ref& ref, const std::string& preserved_global_id) const {
         impl().add_preserving_global_id(ref, preserved_global_id);
     }
@@ -3851,11 +4002,120 @@ public:
                                   cxx_error& err) const {
         impl().add_preserving_global_id(ref, preserved_global_id, err);
     }
+    void add_preserving_global_id_in_scope(const dynamic_object_ref& ref,
+                                           const std::string& preserved_global_id,
+                                           const std::string& scope_key,
+                                           cxx_error& err) const {
+        impl().add_preserving_global_id_in_scope(ref, preserved_global_id, scope_key, err);
+    }
 #if LATTICE_HAS_FRT
     void add_bulk(std::vector<dynamic_object_ref*>& objects) const { impl().add_bulk(objects); }
+    void add_bulk_in_scope(std::vector<dynamic_object_ref*>& objects, const std::string& scope_key) const {
+        impl().add_bulk_in_scope(objects, scope_key);
+    }
 #else
     void add_bulk(std::vector<dynamic_object_ref>& objects) const { impl().add_bulk(objects); }
+    void add_bulk_in_scope(std::vector<dynamic_object_ref>& objects, const std::string& scope_key) const {
+        impl().add_bulk_in_scope(objects, scope_key);
+    }
 #endif
+    evict_scope_result evict_scope(const std::string& scope_key) const {
+        return sealed([&] { return impl().evict_scope(scope_key); });
+    }
+    void touch_scope(const std::string& scope_key) const {
+        sealed([&] { impl().touch_scope(scope_key); });
+    }
+    uint64_t add_scoped_table_observer(const std::string& scope_key,
+                                       const std::string& table_name,
+                                       void* context,
+                                       void (*callback)(void* ctx,
+                                                        const char* const* operations,
+                                                        const int64_t* row_ids,
+                                                        const char* const* global_row_ids,
+                                                        size_t count),
+                                       void (*destroy)(void*) = nullptr) const {
+        return sealed([&] {
+            return impl().add_scoped_table_observer(scope_key, table_name, context, callback, destroy);
+        });
+    }
+    void remove_scoped_table_observer(uint64_t token) const {
+        sealed([&] { impl().remove_scoped_table_observer(token); });
+    }
+
+    // Sync v2 lifecycle & scope management (sealed)
+    bool enable_sync_v2(const swift_sync_v2_config& cfg) const {
+        return sealed([&] { return impl().enable_sync_v2(cfg); });
+    }
+    void disable_sync_v2() const {
+        sealed([&] { impl().disable_sync_v2(); });
+    }
+    int32_t sync_v2_state() const {
+        return impl().sync_v2_state();
+    }
+    bool is_sync_v2_connected() const {
+        return impl().is_sync_v2_connected();
+    }
+    bool sync_v2_subscribe(const std::vector<std::string>& scope_keys) const {
+        return sealed([&] { return impl().sync_v2_subscribe(scope_keys); });
+    }
+    bool sync_v2_unsubscribe(const std::vector<std::string>& scope_keys) const {
+        return sealed([&] { return impl().sync_v2_unsubscribe(scope_keys); });
+    }
+    bool sync_v2_send_ephemeral(const std::string& scope_key,
+                                const std::string& stream_id_uuid,
+                                uint64_t seq,
+                                const ByteVector& payload) const {
+        return sealed([&] {
+            return impl().sync_v2_send_ephemeral(scope_key, stream_id_uuid, seq, payload);
+        });
+    }
+    uint64_t sync_v2_add_ephemeral_observer(
+        void* context,
+        void (*callback)(void* ctx,
+                         const char* scope_key,
+                         const char* stream_id,
+                         uint64_t seq,
+                         const uint8_t* payload,
+                         size_t len),
+        void (*destroy)(void*) = nullptr) const {
+        return sealed([&] {
+            return impl().sync_v2_add_ephemeral_observer(context, callback, destroy);
+        });
+    }
+    void sync_v2_remove_ephemeral_observer(uint64_t token) const {
+        sealed([&] { impl().sync_v2_remove_ephemeral_observer(token); });
+    }
+    bool sync_v2_refresh_auth(int32_t auth_mode, const std::string& auth_token) const {
+        return sealed([&] { return impl().sync_v2_refresh_auth(auth_mode, auth_token); });
+    }
+    swift_scope_status sync_v2_get_scope_status(const std::string& scope_key) const {
+        return sealed([&] { return impl().sync_v2_get_scope_status(scope_key); });
+    }
+    std::vector<swift_scope_status> sync_v2_list_scopes() const {
+        return sealed([&] { return impl().sync_v2_list_scopes(); });
+    }
+    bool sync_v2_set_scope_pinned(const std::string& scope_key, bool pinned) const {
+        return sealed([&] { return impl().sync_v2_set_scope_pinned(scope_key, pinned); });
+    }
+    void sync_v2_set_on_state_change(void* context,
+                                     void (*callback)(void* ctx, int32_t state),
+                                     void (*destroy)(void*) = nullptr) const {
+        sealed([&] { impl().sync_v2_set_on_state_change(context, callback, destroy); });
+    }
+    void sync_v2_set_on_scope_state(void* context,
+                                    void (*callback)(void* ctx,
+                                                     const char* scope_key,
+                                                     int32_t status,
+                                                     uint64_t watermark_seq,
+                                                     const char* error_message),
+                                    void (*destroy)(void*) = nullptr) const {
+        sealed([&] { impl().sync_v2_set_on_scope_state(context, callback, destroy); });
+    }
+    void sync_v2_set_on_error(void* context,
+                              void (*callback)(void* ctx, const char* error, int64_t len),
+                              void (*destroy)(void*) = nullptr) const {
+        sealed([&] { impl().sync_v2_set_on_error(context, callback, destroy); });
+    }
     bool remove(const dynamic_object_ref& obj) const {
         return sealed([&] { return impl().remove(obj); });
     }

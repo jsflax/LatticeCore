@@ -21,6 +21,8 @@
 
 namespace lattice {
 
+class lattice_db;
+
 // ============================================================================
 // Sync v2 Schema & Intern Mapping
 // ============================================================================
@@ -291,6 +293,10 @@ public:
                     schema_intern_map schema,
                     sync_v2_config config,
                     std::unique_ptr<sync_transport> transport);
+    synchronizer_v2(lattice_db& owner,
+                    schema_intern_map schema,
+                    sync_v2_config config,
+                    std::unique_ptr<sync_transport> transport);
     ~synchronizer_v2();
 
     synchronizer_v2(const synchronizer_v2&) = delete;
@@ -306,6 +312,7 @@ public:
     void subscribe(const std::vector<std::string>& scope_keys);
     void unsubscribe(const std::vector<std::string>& scope_keys);
     void evict_scope(const std::string& scope_key);
+    void cancel_scope_for_eviction(const std::string& scope_key);
     std::optional<scope_record> get_scope_record(const std::string& scope_key);
 
     // Local write-path enqueue (coalesced into `_lattice_sync_outbox_v2`) & flush
@@ -377,6 +384,7 @@ private:
     void handle_pong(const wire_v2::msg_pong& msg);
 
     database& db_;
+    lattice_db* owner_db_ = nullptr;
     schema_intern_map schema_;
     sync_v2_config config_;
     std::unique_ptr<sync_transport> transport_;

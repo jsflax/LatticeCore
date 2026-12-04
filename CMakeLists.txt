@@ -247,6 +247,7 @@ add_executable(LatticeCoreTests
     Tests/LatticeCoreTests/hlc_tests.cpp
     Tests/LatticeCoreTests/wire_v2_tests.cpp
     Tests/LatticeCoreTests/sync_v2_convergence_tests.cpp
+    Tests/LatticeCoreTests/sync_v2_integration_tests.cpp
     Tests/LatticeCoreTests/CAPISurfaceTests.cpp
     Tests/LatticeCoreTests/scoped_storage_tests.cpp
     Tests/LatticeCAPIHeaderCheck/capi_header_compiles.c
@@ -326,6 +327,15 @@ add_executable(LatticeSyncV2Tests
 )
 target_link_libraries(LatticeSyncV2Tests PRIVATE LatticeCore gtest_main)
 gtest_discover_tests(LatticeSyncV2Tests TEST_PREFIX "SyncV2.")
+
+# Focused end-to-end Wave 1A + 1B integration suite (scoped storage + Sync v2 + bridge).
+add_executable(LatticeSyncV2IntegrationTests
+    Tests/LatticeCoreTests/sync_v2_integration_tests.cpp
+)
+target_link_libraries(LatticeSyncV2IntegrationTests PRIVATE LatticeCore LatticeSwiftCppBridge gtest_main)
+target_include_directories(LatticeSyncV2IntegrationTests PRIVATE Tests/LatticeCoreTests)
+gtest_discover_tests(LatticeSyncV2IntegrationTests TEST_PREFIX "Integration.")
+gtest_discover_tests(LatticeScopedStorageTests TEST_PREFIX "ScopedStorage.")
 
 # Focused C11 header + CAPI surface freeze verification target.
 add_executable(LatticeCAPISurfaceTests

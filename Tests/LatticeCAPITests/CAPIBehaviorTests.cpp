@@ -2467,3 +2467,45 @@ TEST(CAPISyncV2, ReleaseWithoutCloseTearsDownSyncV2Cleanly) {
     lattice_set_network_factory(nullptr);
     lattice_network_factory_release(factory);
 }
+
+
+TEST(CAPISyncV2, ScopedParameterizedQueryAndEvictScopeClearRows) {
+    PersonSchema schema;
+    lattice_db_t* db = lattice_db_create_with_schemas(nullptr, &schema.schema, 1);
+    ASSERT_NE(db, nullptr);
+
+    lattice_object_t* a = add_person(db, "Alice", 30);
+    lattice_object_t* b = add_person(db, "Bob", 20);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    lattice_object_release(a);
+    lattice_object_release(b);
+
+    // Parameterized scopeKey handles single quotes safely without SQL injection/errors.
+    lattice_scoped_t* quoted = lattice_scoped_create(db, "room:o'brien");
+    ASSERT_NE(quoted, nullptr);
+    EXPECT_EQ(lattice_scoped_count(quoted, "Person", nullptr), 0u);
+    lattice_results_t* qres = lattice_scoped_query(quoted, "Person", "age > 10", nullptr, 0, 0);
+    ASSERT_NE(qres, nullptr);
+    EXPECT_EQ(lattice_results_count(qres), 0u);
+    lattice_results_free(qres);
+    lattice_scoped_release(quoted);
+
+    // Default scope sees both rows and filters with where_clause.
+    lattice_scoped_t* def = lattice_scoped_create(db, "default");
+    ASSERT_NE(def, nullptr);
+    EXPECT_EQ(lattice_scoped_count(def, "Person", nullptr), 2u);
+    EXPECT_EQ(lattice_scoped_count(def, "Person", "age >= 25"), 1u);
+    lattice_results_t* filtered = lattice_scoped_query(def, "Person", "age >= 25", "age DESC", 10, 0);
+    ASSERT_NE(filtered, nullptr);
+    EXPECT_EQ(lattice_results_count(filtered), 1u);
+    lattice_results_free(filtered);
+
+    // lattice_evict_scope delegates through swift_lattice -> lattice_db::evict_scope.
+    EXPECT_EQ(lattice_evict_scope(db, "default"), LATTICE_OK);
+    EXPECT_EQ(lattice_scoped_count(def, "Person", nullptr), 0u);
+
+    lattice_scoped_release(def);
+    lattice_db_close(db);
+    lattice_db_release(db);
+}

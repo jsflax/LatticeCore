@@ -279,6 +279,12 @@ void swift_lattice::add_in_scope(dynamic_object &obj, const std::string& scope_k
 }
 
 void swift_lattice::add_preserving_global_id(dynamic_object &obj, const std::string& preserved_global_id) {
+    add_preserving_global_id_in_scope(obj, preserved_global_id, kDefaultScopeKey);
+}
+
+void swift_lattice::add_preserving_global_id_in_scope(dynamic_object &obj,
+                                                      const std::string& preserved_global_id,
+                                                      const std::string& scope_key) {
     if (lattice_db::is_closed()) return;
     if (obj.lattice) {
         LOG_ERROR("swift_lattice", "Cannot add already managed object (table: %s)", obj.unmanaged_.table_name.c_str());
@@ -288,18 +294,19 @@ void swift_lattice::add_preserving_global_id(dynamic_object &obj, const std::str
         LOG_ERROR("swift_lattice", "Cannot add a deleted object (table: %s)", obj.unmanaged_.table_name.c_str());
         throw std::runtime_error("Cannot add a deleted object");
     }
+    const std::string effective_scope = scope_key.empty() ? std::string(kDefaultScopeKey) : scope_key;
     auto& unmanaged_obj = obj.unmanaged_;
     const std::string& table_name = unmanaged_obj.table_name;
     auto upsert_cols = get_upsert_columns(table_name);
     materialize_link_shadow_conflict_cols(unmanaged_obj, upsert_cols);
 
-    // Add with optional conflict columns for upsert, preserving globalId
+    // Add with optional conflict columns for upsert, preserving globalId and scopeKey
     const managed<swift_dynamic_object> object = lattice_db::add(
-        std::move(unmanaged_obj), unmanaged_obj.instance_schema(), upsert_cols, preserved_global_id);
+        std::move(unmanaged_obj), unmanaged_obj.instance_schema(), upsert_cols, preserved_global_id, effective_scope);
 
     for (auto& [name, link] : unmanaged_obj.link_values) {
         if (!link->lattice) {
-            add(*link);
+            add_in_scope(*link, effective_scope);
         }
         managed<swift_dynamic_object*> link_field = object.get_managed_field<swift_dynamic_object*>(name);
         link_field = link->managed_.as_link();
@@ -308,7 +315,7 @@ void swift_lattice::add_preserving_global_id(dynamic_object &obj, const std::str
         auto link_list_field = object.get_managed_field<std::vector<swift_dynamic_object*>>(name);
         for (auto& obj_ptr : list->unmanaged_) {
             if (!obj_ptr->lattice) {
-                add(*obj_ptr);
+                add_in_scope(*obj_ptr, effective_scope);
             }
             link_list_field.push_back(&obj_ptr->managed_);
         }
@@ -326,6 +333,10 @@ void swift_lattice::add_preserving_global_id(dynamic_object &obj, const std::str
 }
 
 void swift_lattice::add_bulk(DynamicObjectRefPtrVector& objects) {
+    add_bulk_in_scope(objects, kDefaultScopeKey);
+}
+
+void swift_lattice::add_bulk_in_scope(DynamicObjectRefPtrVector& objects, const std::string& scope_key) {
     if (lattice_db::is_closed()) return;
     if (objects.empty()) {
         return;
@@ -336,18 +347,20 @@ void swift_lattice::add_bulk(DynamicObjectRefPtrVector& objects) {
             throw std::runtime_error("Cannot add a deleted object");
         }
     }
+    const std::string effective_scope = scope_key.empty() ? std::string(kDefaultScopeKey) : scope_key;
     // Use schema from first object (all objects in the batch should have the same schema)
     auto schema = LATTICE_DEREF_REF(objects[0]).impl_->unmanaged_.instance_schema();
     auto upsert_cols = get_upsert_columns(schema.table_name);
     std::vector<swift_dynamic_object> v;
+    v.reserve(objects.size());
     for (auto& o : objects) { v.push_back(LATTICE_DEREF_REF(o).impl_->unmanaged_); }
-    auto managed_vector = lattice_db::add_bulk_with_schema(std::move(v), schema, upsert_cols);
+    auto managed_vector = lattice_db::add_bulk_with_schema(std::move(v), schema, upsert_cols, effective_scope);
     for (size_t i = 0; i < managed_vector.size(); i++) {
         auto unmanaged_obj = v[i];
         LATTICE_DEREF_REF(objects[i]).impl_->manage(managed_vector[i]);
         for (auto& [name, link] : unmanaged_obj.link_values) {
             if (!link->lattice) {
-                add(*link);
+                add_in_scope(*link, effective_scope);
             }
 
             managed<swift_dynamic_object*> link_field = LATTICE_DEREF_REF(objects[i]).impl_->managed_.get_managed_field<swift_dynamic_object*>(name);
@@ -2109,3 +2122,549 @@ SWIFT_NAME(createDynamic(config:error:)) {
     return _make(impl);
 }
 #endif
+
+
+// ============================================================================
+// Scoped observers & Binary Sync v2 lifecycle on swift_lattice
+// ============================================================================
+
+namespace lattice {
+
+swift_lattice::~swift_lattice() {
+    teardown_sync_v2_and_scoped_observers();
+}
+
+void swift_lattice::teardown_sync_v2_and_scoped_observers() noexcept {
+    std::unordered_map<uint64_t, notification_token> retired_scoped;
+    {
+        std::lock_guard<std::mutex> lock(scoped_observers_mutex_);
+        retired_scoped.swap(scoped_observers_);
+    }
+    retired_scoped.clear();
+
+    std::shared_ptr<synchronizer_v2> old_sync;
+    std::vector<sync_v2_ephemeral_observer_entry> retired_ephemeral;
+    std::function<void(::lattice::sync_v2_state)> retired_state_cb;
+    std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> retired_scope_cb;
+    std::function<void(const std::string&)> retired_err_cb;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+        old_sync = std::move(sync_v2_);
+        retired_ephemeral.swap(sync_v2_ephemeral_observers_);
+        retired_state_cb = std::move(sync_v2_on_state_change_);
+        retired_scope_cb = std::move(sync_v2_on_scope_state_);
+        retired_err_cb = std::move(sync_v2_on_error_);
+    }
+    if (old_sync) {
+        try { old_sync->disconnect(); } catch (...) {}
+        old_sync.reset();
+    }
+    retired_ephemeral.clear();
+}
+
+std::shared_ptr<synchronizer_v2> swift_lattice::snapshot_sync_v2() const {
+    std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+    return sync_v2_;
+}
+
+schema_intern_map swift_lattice::build_sync_v2_schema_map() {
+    schema_intern_map map;
+    for (const auto& table_name : dynamic_table_names()) {
+        sync_v2_table_schema tbl;
+        tbl.name = table_name;
+        tbl.kind = wire_v2::table_kind::model;
+        for (const auto& prop : dynamic_properties_for(table_name)) {
+            if (prop.kind == property_kind::primitive ||
+                prop.kind == property_kind::link ||
+                prop.kind == property_kind::union_type) {
+                sync_v2_column_schema col;
+                col.name = prop.column_name.empty() ? prop.name : prop.column_name;
+                col.type = prop.type;
+                col.nullable = prop.nullable;
+                col.is_vector = prop.is_vector;
+                col.is_geo_bounds = prop.is_geo_bounds;
+                tbl.columns.push_back(std::move(col));
+            }
+            if ((prop.kind == property_kind::list ||
+                 prop.kind == property_kind::virtual_list) &&
+                !prop.link_table.empty()) {
+                sync_v2_table_schema lt;
+                lt.name = prop.link_table;
+                lt.kind = wire_v2::table_kind::link_list;
+                lt.lhs_table = table_name;
+                lt.rhs_table = prop.target_table;
+                lt.is_virtual = (prop.kind == property_kind::virtual_list);
+                map.register_table(std::move(lt));
+            }
+            if (prop.kind == property_kind::virtual_link && !prop.link_table.empty()) {
+                sync_v2_table_schema lt;
+                lt.name = prop.link_table;
+                lt.kind = wire_v2::table_kind::link_to_one;
+                lt.lhs_table = table_name;
+                lt.rhs_table = prop.target_table;
+                lt.is_virtual = true;
+                map.register_table(std::move(lt));
+            }
+            if (prop.kind == property_kind::union_type &&
+                !prop.union_desc.union_table_name.empty()) {
+                sync_v2_table_schema ut;
+                ut.name = prop.union_desc.union_table_name;
+                ut.kind = wire_v2::table_kind::union_table;
+                for (const auto& c : prop.union_desc.cases) {
+                    for (const auto& v : c.values) {
+                        sync_v2_column_schema uc;
+                        uc.name = (c.values.size() == 1 && v.param_name.empty())
+                            ? c.case_name
+                            : (c.case_name + "__" + v.param_name);
+                        uc.type = v.type;
+                        ut.columns.push_back(std::move(uc));
+                    }
+                }
+                map.register_table(std::move(ut));
+            }
+            if (prop.is_geo_bounds) {
+                const std::string geo_list_tbl = "_" + table_name + "_" + prop.name;
+                if (db().table_exists(geo_list_tbl)) {
+                    sync_v2_table_schema gt;
+                    gt.name = geo_list_tbl;
+                    gt.kind = wire_v2::table_kind::geo_list;
+                    gt.lhs_table = table_name;
+                    map.register_table(std::move(gt));
+                }
+            }
+        }
+        map.register_table(std::move(tbl));
+    }
+    return map;
+}
+
+evict_scope_result swift_lattice::evict_scope(const std::string& scope_key) {
+    if (scope_key.empty()) {
+        throw std::invalid_argument("scope_key must not be empty");
+    }
+    if (auto sync = snapshot_sync_v2()) {
+        sync->cancel_scope_for_eviction(scope_key);
+    }
+    return lattice_db::evict_scope(scope_key);
+}
+
+uint64_t swift_lattice::add_scoped_table_observer(
+    const std::string& scope_key,
+    const std::string& table_name,
+    void* context,
+    void (*callback)(void* ctx,
+                     const char* const* operations,
+                     const int64_t* row_ids,
+                     const char* const* global_row_ids,
+                     size_t count),
+    void (*destroy)(void*)) {
+    if (!callback) {
+        if (context && destroy) destroy(context);
+        return 0;
+    }
+    auto shared_ctx = std::shared_ptr<void>(context, destroy ? destroy : [](void*){});
+    auto cb = callback;
+    notification_token tok = scoped(scope_key).add_table_observer(
+        table_name,
+        [shared_ctx, cb](const std::vector<change_event>& batch) {
+            if (batch.empty()) return;
+            std::vector<const char*> ops; ops.reserve(batch.size());
+            std::vector<int64_t> row_ids; row_ids.reserve(batch.size());
+            std::vector<const char*> gids; gids.reserve(batch.size());
+            for (const auto& [_, op, row_id, gid, __] : batch) {
+                ops.push_back(op.c_str());
+                row_ids.push_back(row_id);
+                gids.push_back(gid.c_str());
+            }
+            cb(shared_ctx.get(), ops.data(), row_ids.data(), gids.data(), batch.size());
+        });
+    const uint64_t id = next_scoped_observer_id_.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(scoped_observers_mutex_);
+        scoped_observers_.emplace(id, std::move(tok));
+    }
+    return id;
+}
+
+void swift_lattice::remove_scoped_table_observer(uint64_t token) {
+    if (token == 0) return;
+    notification_token removed;
+    {
+        std::lock_guard<std::mutex> lock(scoped_observers_mutex_);
+        auto it = scoped_observers_.find(token);
+        if (it == scoped_observers_.end()) return;
+        removed = std::move(it->second);
+        scoped_observers_.erase(it);
+    }
+}
+
+bool swift_lattice::enable_sync_v2(const swift_sync_v2_config& cfg) {
+    if (cfg.wss_endpoint.empty()) {
+        throw std::invalid_argument("wss_endpoint is required");
+    }
+    if (cfg.auth_mode != static_cast<int32_t>(wire_v2::auth_mode::bearer) &&
+        cfg.auth_mode != static_cast<int32_t>(wire_v2::auth_mode::transport_managed)) {
+        throw std::invalid_argument("invalid auth_mode");
+    }
+    auto factory = get_network_factory();
+    if (!factory) {
+        throw std::invalid_argument("no network factory registered for sync v2");
+    }
+    auto transport = factory->create_sync_transport();
+    if (!transport) {
+        throw std::runtime_error("network factory returned null sync transport");
+    }
+
+    sync_v2_config native_cfg;
+    native_cfg.websocket_url = cfg.wss_endpoint;
+    native_cfg.auth_mode = static_cast<wire_v2::auth_mode>(cfg.auth_mode);
+    native_cfg.auth_token = cfg.auth_token;
+    if (!cfg.client_id.empty()) native_cfg.client_id = cfg.client_id;
+    native_cfg.actor_hash = cfg.actor_hash;
+    native_cfg.schema_digest = cfg.schema_digest;
+    native_cfg.pinned_server_certificate_sha256 = cfg.pinned_server_certificate_sha256;
+    if (cfg.max_frame_bytes > 0) native_cfg.max_frame_bytes = cfg.max_frame_bytes;
+    native_cfg.enable_zstd = cfg.enable_zstd;
+    native_cfg.enable_intern = cfg.enable_intern;
+    native_cfg.auto_reconnect = cfg.auto_reconnect;
+
+    ::lattice::ensure_sync_v2_tables(db());
+    for (const auto& rec : list_scope_records(db())) {
+        if (rec.state == scope_state::subscribing ||
+            rec.state == scope_state::active ||
+            rec.state == scope_state::bootstrapping) {
+            native_cfg.initial_scopes.push_back(rec.scope_key);
+        }
+    }
+
+    auto schema_map = build_sync_v2_schema_map();
+    auto sync = std::make_shared<synchronizer_v2>(
+        *this, std::move(schema_map), std::move(native_cfg), std::move(transport));
+
+    sync->set_on_ephemeral_delta([this](const wire_v2::msg_ephemeral_delta& delta) {
+        std::vector<sync_v2_ephemeral_observer_entry> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+            snapshot = sync_v2_ephemeral_observers_;
+        }
+        for (const auto& obs : snapshot) {
+            if (obs.deliver) obs.deliver(delta);
+        }
+    });
+    sync->set_on_state_change([this](::lattice::sync_v2_state st) {
+        std::function<void(::lattice::sync_v2_state)> cb;
+        {
+            std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+            cb = sync_v2_on_state_change_;
+        }
+        if (cb) cb(st);
+    });
+    sync->set_on_scope_state([this](const std::string& scope_key,
+                                    wire_v2::sub_status st,
+                                    uint64_t watermark_seq,
+                                    const std::string& err) {
+        std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> cb;
+        {
+            std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+            cb = sync_v2_on_scope_state_;
+        }
+        if (cb) cb(scope_key, st, watermark_seq, err);
+    });
+    sync->set_on_error([this](const std::string& err) {
+        std::function<void(const std::string&)> cb;
+        {
+            std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+            cb = sync_v2_on_error_;
+        }
+        if (cb) cb(err);
+    });
+
+    std::shared_ptr<synchronizer_v2> old_sync;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+        old_sync = std::move(sync_v2_);
+        sync_v2_ = sync;
+    }
+    if (old_sync) {
+        old_sync->disconnect();
+    }
+
+    sync->connect();
+    return true;
+}
+
+void swift_lattice::disable_sync_v2() {
+    std::shared_ptr<synchronizer_v2> old_sync;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+        old_sync = std::move(sync_v2_);
+    }
+    if (old_sync) {
+        old_sync->disconnect();
+    }
+}
+
+int32_t swift_lattice::sync_v2_state() const {
+    auto sync = snapshot_sync_v2();
+    return sync ? static_cast<int32_t>(sync->state())
+                : static_cast<int32_t>(lattice::sync_v2_state::disconnected);
+}
+
+bool swift_lattice::is_sync_v2_connected() const {
+    auto sync = snapshot_sync_v2();
+    return sync && sync->is_ready();
+}
+
+bool swift_lattice::sync_v2_subscribe(const std::vector<std::string>& scope_keys) {
+    for (const auto& sk : scope_keys) {
+        if (sk.empty()) {
+            throw std::invalid_argument("scope_keys contains empty string");
+        }
+    }
+    if (scope_keys.empty()) return true;
+    if (auto sync = snapshot_sync_v2()) {
+        sync->subscribe(scope_keys);
+    } else {
+        ::lattice::ensure_sync_v2_tables(db());
+        const double now_s = std::chrono::duration<double>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        for (const auto& sk : scope_keys) {
+            auto rec = read_scope_record(db(), sk)
+                .value_or(scope_record{sk, 0, scope_state::unsubscribed, 0.0, false});
+            rec.state = scope_state::subscribing;
+            rec.last_accessed_at = now_s;
+            upsert_scope_record(db(), rec);
+        }
+    }
+    return true;
+}
+
+bool swift_lattice::sync_v2_unsubscribe(const std::vector<std::string>& scope_keys) {
+    for (const auto& sk : scope_keys) {
+        if (sk.empty()) {
+            throw std::invalid_argument("scope_keys contains empty string");
+        }
+    }
+    if (scope_keys.empty()) return true;
+    if (auto sync = snapshot_sync_v2()) {
+        sync->unsubscribe(scope_keys);
+    } else {
+        ::lattice::ensure_sync_v2_tables(db());
+        const double now_s = std::chrono::duration<double>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        for (const auto& sk : scope_keys) {
+            if (auto rec = read_scope_record(db(), sk)) {
+                rec->state = scope_state::unsubscribed;
+                rec->last_accessed_at = now_s;
+                upsert_scope_record(db(), *rec);
+            }
+        }
+    }
+    return true;
+}
+
+bool swift_lattice::sync_v2_send_ephemeral_raw(const std::string& scope_key,
+                                               const uuid_t& stream_id,
+                                               uint64_t seq,
+                                               const ByteVector& payload) {
+    if (scope_key.empty()) {
+        throw std::invalid_argument("scope_key is required");
+    }
+    auto sync = snapshot_sync_v2();
+    if (!sync) {
+        throw std::invalid_argument("sync v2 is not enabled on this database");
+    }
+    return sync->send_ephemeral_delta(scope_key, stream_id, seq, payload);
+}
+
+bool swift_lattice::sync_v2_send_ephemeral(const std::string& scope_key,
+                                           const std::string& stream_id_uuid,
+                                           uint64_t seq,
+                                           const ByteVector& payload) {
+    return sync_v2_send_ephemeral_raw(scope_key, uuid_t::from_string(stream_id_uuid), seq, payload);
+}
+
+uint64_t swift_lattice::sync_v2_add_ephemeral_observer_fn(
+    std::function<void(const wire_v2::msg_ephemeral_delta&)> fn) {
+    if (!fn) return 0;
+    const uint64_t token = next_sync_v2_ephemeral_token_.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+    sync_v2_ephemeral_observers_.push_back({token, std::move(fn)});
+    return token;
+}
+
+uint64_t swift_lattice::sync_v2_add_ephemeral_observer(
+    void* context,
+    void (*callback)(void* ctx,
+                     const char* scope_key,
+                     const char* stream_id,
+                     uint64_t seq,
+                     const uint8_t* payload,
+                     size_t len),
+    void (*destroy)(void*)) {
+    if (!callback) {
+        if (context && destroy) destroy(context);
+        return 0;
+    }
+    auto shared_ctx = std::shared_ptr<void>(context, destroy ? destroy : [](void*){});
+    auto cb = callback;
+    return sync_v2_add_ephemeral_observer_fn(
+        [shared_ctx, cb](const wire_v2::msg_ephemeral_delta& delta) {
+            const std::string sid = delta.stream_id.to_string();
+            cb(shared_ctx.get(),
+               delta.scope_key.c_str(),
+               sid.c_str(),
+               delta.seq,
+               delta.payload.empty() ? nullptr : delta.payload.data(),
+               delta.payload.size());
+        });
+}
+
+void swift_lattice::sync_v2_remove_ephemeral_observer(uint64_t token) {
+    if (token == 0) return;
+    sync_v2_ephemeral_observer_entry removed{};
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+        for (auto it = sync_v2_ephemeral_observers_.begin();
+             it != sync_v2_ephemeral_observers_.end(); ++it) {
+            if (it->token == token) {
+                removed = std::move(*it);
+                sync_v2_ephemeral_observers_.erase(it);
+                break;
+            }
+        }
+    }
+}
+
+bool swift_lattice::sync_v2_refresh_auth(int32_t auth_mode, const std::string& auth_token) {
+    if (auth_mode != static_cast<int32_t>(wire_v2::auth_mode::bearer) &&
+        auth_mode != static_cast<int32_t>(wire_v2::auth_mode::transport_managed)) {
+        throw std::invalid_argument("invalid auth_mode");
+    }
+    auto sync = snapshot_sync_v2();
+    if (!sync) {
+        throw std::invalid_argument("sync v2 is not enabled on this database");
+    }
+    return sync->refresh_auth(static_cast<wire_v2::auth_mode>(auth_mode), auth_token);
+}
+
+swift_scope_status swift_lattice::sync_v2_get_scope_status(const std::string& scope_key) {
+    if (scope_key.empty()) {
+        throw std::invalid_argument("scope_key must not be empty");
+    }
+    ::lattice::ensure_sync_v2_tables(db());
+    swift_scope_status out;
+    out.scope_key = scope_key;
+    if (auto rec = read_scope_record(db(), scope_key)) {
+        out.watermark_seq = rec->watermark_seq;
+        out.state = static_cast<int32_t>(rec->state);
+        out.last_accessed_at = rec->last_accessed_at;
+        out.pinned = rec->pinned;
+    }
+    return out;
+}
+
+std::vector<swift_scope_status> swift_lattice::sync_v2_list_scopes() {
+    ::lattice::ensure_sync_v2_tables(db());
+    const auto recs = list_scope_records(db());
+    std::vector<swift_scope_status> out;
+    out.reserve(recs.size());
+    for (const auto& rec : recs) {
+        swift_scope_status st;
+        st.scope_key = rec.scope_key;
+        st.watermark_seq = rec.watermark_seq;
+        st.state = static_cast<int32_t>(rec.state);
+        st.last_accessed_at = rec.last_accessed_at;
+        st.pinned = rec.pinned;
+        out.push_back(std::move(st));
+    }
+    return out;
+}
+
+bool swift_lattice::sync_v2_set_scope_pinned(const std::string& scope_key, bool pinned) {
+    if (scope_key.empty()) {
+        throw std::invalid_argument("scope_key must not be empty");
+    }
+    ::lattice::ensure_sync_v2_tables(db());
+    auto rec = read_scope_record(db(), scope_key)
+        .value_or(scope_record{scope_key, 0, scope_state::unsubscribed, 0.0, false});
+    rec.pinned = pinned;
+    rec.last_accessed_at = std::chrono::duration<double>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    upsert_scope_record(db(), rec);
+    return true;
+}
+
+void swift_lattice::sync_v2_set_on_state_change(void* context,
+                                                void (*callback)(void* ctx, int32_t state),
+                                                void (*destroy)(void*)) {
+    std::function<void(::lattice::sync_v2_state)> next;
+    if (callback) {
+        auto shared_ctx = std::shared_ptr<void>(context, destroy ? destroy : [](void*){});
+        auto cb = callback;
+        next = [shared_ctx, cb](::lattice::sync_v2_state st) {
+            cb(shared_ctx.get(), static_cast<int32_t>(st));
+        };
+    } else if (context && destroy) {
+        destroy(context);
+    }
+    std::function<void(::lattice::sync_v2_state)> retired;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+        retired = std::move(sync_v2_on_state_change_);
+        sync_v2_on_state_change_ = std::move(next);
+    }
+}
+
+void swift_lattice::sync_v2_set_on_scope_state(
+    void* context,
+    void (*callback)(void* ctx,
+                     const char* scope_key,
+                     int32_t status,
+                     uint64_t watermark_seq,
+                     const char* error_message),
+    void (*destroy)(void*)) {
+    std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> next;
+    if (callback) {
+        auto shared_ctx = std::shared_ptr<void>(context, destroy ? destroy : [](void*){});
+        auto cb = callback;
+        next = [shared_ctx, cb](const std::string& scope_key,
+                                wire_v2::sub_status st,
+                                uint64_t watermark_seq,
+                                const std::string& error_message) {
+            cb(shared_ctx.get(), scope_key.c_str(), static_cast<int32_t>(st),
+               watermark_seq, error_message.c_str());
+        };
+    } else if (context && destroy) {
+        destroy(context);
+    }
+    std::function<void(const std::string&, wire_v2::sub_status, uint64_t, const std::string&)> retired;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+        retired = std::move(sync_v2_on_scope_state_);
+        sync_v2_on_scope_state_ = std::move(next);
+    }
+}
+
+void swift_lattice::sync_v2_set_on_error(void* context,
+                                         void (*callback)(void* ctx, const char* error, int64_t len),
+                                         void (*destroy)(void*)) {
+    std::function<void(const std::string&)> next;
+    if (callback) {
+        auto shared_ctx = std::shared_ptr<void>(context, destroy ? destroy : [](void*){});
+        auto cb = callback;
+        next = [shared_ctx, cb](const std::string& error) {
+            cb(shared_ctx.get(), error.c_str(), static_cast<int64_t>(error.size()));
+        };
+    } else if (context && destroy) {
+        destroy(context);
+    }
+    std::function<void(const std::string&)> retired;
+    {
+        std::lock_guard<std::mutex> lock(sync_v2_mutex_);
+        retired = std::move(sync_v2_on_error_);
+        sync_v2_on_error_ = std::move(next);
+    }
+}
+
+}  // namespace lattice

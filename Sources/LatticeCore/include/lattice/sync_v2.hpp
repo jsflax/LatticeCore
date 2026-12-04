@@ -394,7 +394,6 @@ private:
     lattice_db* owner_db_ = nullptr;
     schema_intern_map schema_;
     sync_v2_config config_;
-    std::unique_ptr<sync_transport> transport_;
     std::shared_ptr<hlc_clock> clock_;
     std::shared_ptr<sync_v2_capture_bridge> capture_bridge_;
 
@@ -423,6 +422,10 @@ private:
     on_ephemeral_delta_fn on_ephemeral_delta_;
     on_pong_fn on_pong_;
     on_error_fn on_error_;
+
+    // Declared LAST (and reset inside ~synchronizer_v2) so transport destruction
+    // drains external receive callbacks before mutex_/callback_mutex_/clock_ tear down.
+    std::unique_ptr<sync_transport> transport_;
 };
 
 }  // namespace lattice

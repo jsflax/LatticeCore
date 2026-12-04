@@ -170,10 +170,16 @@ private:
     disconnect_fn_ptr destroy_ = nullptr;
     certificate_pin_fn_ptr certificate_pin_ = nullptr;
 
-    on_open_handler on_open_;
-    on_message_handler on_message_;
-    on_error_handler on_error_;
-    on_close_handler on_close_;
+    struct callback_state {
+        mutable std::mutex mutex;
+        on_open_handler on_open;
+        on_message_handler on_message;
+        on_error_handler on_error;
+        on_close_handler on_close;
+    };
+    // Shared so generic_sync_transport remains copyable for Swift C++ interop
+    // while guarding concurrent set_on_* (teardown) vs trigger_on_* (receive thread).
+    std::shared_ptr<callback_state> callbacks_ = std::make_shared<callback_state>();
 
 public:
     // C function pointer constructor (primary, works from Swift on all platforms)
@@ -219,18 +225,71 @@ public:
         if (send_) send_(user_data_, &message);
     }
 
-    void set_on_open(on_open_handler handler) override { on_open_ = handler; }
-    void set_on_message(on_message_handler handler) override { on_message_ = handler; }
-    void set_on_error(on_error_handler handler) override { on_error_ = handler; }
-    void set_on_close(on_close_handler handler) override { on_close_ = handler; }
-
-    void trigger_on_open() { if (on_open_) on_open_(); }
-    void trigger_on_message(const transport_message& msg) {
-        if (on_message_)
-            on_message_(msg);
+    void set_on_open(on_open_handler handler) override {
+        on_open_handler old;
+        {
+            std::lock_guard<std::mutex> lock(callbacks_->mutex);
+            old = std::move(callbacks_->on_open);
+            callbacks_->on_open = std::move(handler);
+        }
     }
-    void trigger_on_error(const std::string& error) { if (on_error_) on_error_(error); }
-    void trigger_on_close(int code, const std::string& reason) { if (on_close_) on_close_(code, reason); }
+    void set_on_message(on_message_handler handler) override {
+        on_message_handler old;
+        {
+            std::lock_guard<std::mutex> lock(callbacks_->mutex);
+            old = std::move(callbacks_->on_message);
+            callbacks_->on_message = std::move(handler);
+        }
+    }
+    void set_on_error(on_error_handler handler) override {
+        on_error_handler old;
+        {
+            std::lock_guard<std::mutex> lock(callbacks_->mutex);
+            old = std::move(callbacks_->on_error);
+            callbacks_->on_error = std::move(handler);
+        }
+    }
+    void set_on_close(on_close_handler handler) override {
+        on_close_handler old;
+        {
+            std::lock_guard<std::mutex> lock(callbacks_->mutex);
+            old = std::move(callbacks_->on_close);
+            callbacks_->on_close = std::move(handler);
+        }
+    }
+
+    void trigger_on_open() {
+        on_open_handler handler;
+        {
+            std::lock_guard<std::mutex> lock(callbacks_->mutex);
+            handler = callbacks_->on_open;
+        }
+        if (handler) handler();
+    }
+    void trigger_on_message(const transport_message& msg) {
+        on_message_handler handler;
+        {
+            std::lock_guard<std::mutex> lock(callbacks_->mutex);
+            handler = callbacks_->on_message;
+        }
+        if (handler) handler(msg);
+    }
+    void trigger_on_error(const std::string& error) {
+        on_error_handler handler;
+        {
+            std::lock_guard<std::mutex> lock(callbacks_->mutex);
+            handler = callbacks_->on_error;
+        }
+        if (handler) handler(error);
+    }
+    void trigger_on_close(int code, const std::string& reason) {
+        on_close_handler handler;
+        {
+            std::lock_guard<std::mutex> lock(callbacks_->mutex);
+            handler = callbacks_->on_close;
+        }
+        if (handler) handler(code, reason);
+    }
 };
 
 using UniqueSyncTransport = std::unique_ptr<sync_transport>;

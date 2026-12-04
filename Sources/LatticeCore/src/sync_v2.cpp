@@ -1742,12 +1742,12 @@ synchronizer_v2::synchronizer_v2(database& db,
     : db_(db)
     , schema_(std::move(schema))
     , config_(std::move(config))
-    , transport_(std::move(transport))
     , clock_(std::make_shared<hlc_clock>(
           config_.actor_hash != 0 ? config_.actor_hash : hlc_actor_hash(config_.client_id),
           config_.wall_clock))
     , negotiated_max_frame_bytes_(std::min(config_.max_frame_bytes, wire_v2::kMaxUncompressedFrameBytes))
-    , negotiated_intern_(config_.enable_intern) {
+    , negotiated_intern_(config_.enable_intern)
+    , transport_(std::move(transport)) {
     ensure_sync_v2_tables(db_);
 
     for (const auto& s : config_.initial_scopes) {
@@ -1791,6 +1791,9 @@ synchronizer_v2::~synchronizer_v2() {
         transport_->set_on_message(nullptr);
         transport_->set_on_error(nullptr);
         transport_->set_on_close(nullptr);
+        // Drain/destroy transport before destroying mutex_, callback_mutex_, clock_, etc.
+        // mutex_ is NOT held here, so in-flight transport callbacks can exit cleanly.
+        transport_.reset();
     }
 }
 

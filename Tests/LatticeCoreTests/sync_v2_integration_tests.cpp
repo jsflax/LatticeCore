@@ -2191,4 +2191,143 @@ TEST(SyncV2Integration, HandleScopeRevokedBridgeCallbackAndLiveObserverInvalidat
     delete owner_ref;
 }
 
+TEST(SyncV2Integration, ConcurrentInboundMessagesDuringTeardownNeverRacesOrDeadlocks) {
+    // Mirrors Swift WebsocketClient's generic_sync_transport lifecycle (in-flight trigger_on_message
+    // gated by destroyed + condition_variable drain inside destroy_fn) while ~synchronizer_v2 runs.
+    struct TeardownTransportCtx {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool destroyed = false;
+        int in_flight = 0;
+        lattice::transport_state st = lattice::transport_state::closed;
+        lattice::generic_sync_transport* cxx = nullptr;
+
+        void drain_and_destroy() {
+            std::unique_lock<std::mutex> lk(mu);
+            destroyed = true;
+            st = lattice::transport_state::closed;
+            cv.wait(lk, [&] { return in_flight == 0; });
+        }
+
+        bool with_cxx(const std::function<void(lattice::generic_sync_transport&)>& fn) {
+            lattice::generic_sync_transport* ptr = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (destroyed || !cxx) return false;
+                ++in_flight;
+                ptr = cxx;
+            }
+            struct Guard {
+                TeardownTransportCtx* self;
+                ~Guard() {
+                    std::lock_guard<std::mutex> lk(self->mu);
+                    if (--self->in_flight == 0 && self->destroyed) {
+                        self->cv.notify_all();
+                    }
+                }
+            } guard{this};
+            fn(*ptr);
+            return true;
+        }
+    };
+
+    TempDir tmp("sync_v2_teardown_race");
+    lattice::configuration cfg(tmp.file("teardown.db"));
+    cfg.local_history = lattice::local_history_config::bounded_header_ring(64);
+    lattice::lattice_db owner_db(cfg);
+    owner_db.ensure_vec0_table("IntSyncNote", "embedding", 4);
+    auto schema = make_int_note_schema();
+
+    // Pre-encode HELLO_ACK, SUB_ACK, EPHEMERAL_DELTA, and STREAM_TX frames
+    lattice::wire_v2::encode_options enc_opts;
+    enc_opts.use_intern = true;
+    const auto hello_bytes = lattice::wire_v2::encode_frame(
+        make_hello_ack(schema, lattice::pack_hlc(1735689600000ULL, 1)), enc_opts);
+
+    std::vector<std::vector<uint8_t>> burst_frames;
+    for (int i = 0; i < 16; ++i) {
+        lattice::wire_v2::frame sub_f;
+        sub_f.flags = lattice::wire_v2::kFlagIntern;
+        sub_f.message = lattice::wire_v2::msg_sub_ack{
+            {{"scope:burst-" + std::to_string(i), lattice::wire_v2::sub_status::stream, 7, ""}}};
+        burst_frames.push_back(lattice::wire_v2::encode_frame(sub_f, enc_opts));
+
+        lattice::wire_v2::frame eph_f;
+        eph_f.flags = lattice::wire_v2::kFlagIntern;
+        eph_f.message = lattice::wire_v2::msg_ephemeral_delta{
+            "scope:burst-0", l_uuid::generate(), static_cast<uint64_t>(i + 1), {0x61, 0x62}};
+        burst_frames.push_back(lattice::wire_v2::encode_frame(eph_f, enc_opts));
+    }
+
+    std::atomic<int> exceptions_caught{0};
+    for (int iter = 0; iter < 30; ++iter) {
+        auto ctx = std::make_shared<TeardownTransportCtx>();
+        auto raw_ctx = new std::shared_ptr<TeardownTransportCtx>(ctx);
+        auto transport = std::make_unique<lattice::generic_sync_transport>(
+            raw_ctx,
+            [](void* ud, const void*, const void*) {
+                auto& c = **static_cast<std::shared_ptr<TeardownTransportCtx>*>(ud);
+                std::lock_guard<std::mutex> lk(c.mu);
+                c.st = lattice::transport_state::open;
+            },
+            [](void* ud) {
+                auto& c = **static_cast<std::shared_ptr<TeardownTransportCtx>*>(ud);
+                std::lock_guard<std::mutex> lk(c.mu);
+                c.st = lattice::transport_state::closed;
+            },
+            [](void* ud) -> lattice::transport_state {
+                auto& c = **static_cast<std::shared_ptr<TeardownTransportCtx>*>(ud);
+                std::lock_guard<std::mutex> lk(c.mu);
+                return c.st;
+            },
+            [](void*, const void*) {});
+        ctx->cxx = transport.get();
+        transport->set_destroy_callback([](void* ud) {
+            auto* holder = static_cast<std::shared_ptr<TeardownTransportCtx>*>(ud);
+            (*holder)->drain_and_destroy();
+            delete holder;
+        });
+
+        lattice::sync_v2_config sync_cfg;
+        sync_cfg.websocket_url = "wss://sync.example.test/v2";
+        sync_cfg.client_id = "teardown-race-client";
+        sync_cfg.initial_scopes = {"scope:burst-0"};
+        auto sync = std::make_unique<lattice::synchronizer_v2>(
+            owner_db, schema, sync_cfg, std::move(transport));
+        sync->connect();
+
+        // Deliver HELLO_ACK so synchronizer_v2 is ready
+        ctx->with_cxx([&](lattice::generic_sync_transport& t) {
+            t.trigger_on_open();
+            t.trigger_on_message(lattice::transport_message::from_binary(hello_bytes));
+        });
+        ASSERT_TRUE(sync->is_ready());
+
+        // Pump inbound frames from a background receive thread while main thread tears down sync
+        std::atomic<bool> started{false};
+        std::thread rx([&] {
+            started.store(true, std::memory_order_release);
+            try {
+                for (int round = 0; round < 64; ++round) {
+                    const auto& bytes = burst_frames[static_cast<size_t>(round) % burst_frames.size()];
+                    const bool alive = ctx->with_cxx([&](lattice::generic_sync_transport& t) {
+                        t.trigger_on_message(lattice::transport_message::from_binary(bytes));
+                    });
+                    if (!alive) break;
+                }
+            } catch (...) {
+                exceptions_caught.fetch_add(1);
+            }
+        });
+
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        // Tear down right in the middle of the inbound frame burst!
+        sync.reset();
+        rx.join();
+    }
+    EXPECT_EQ(exceptions_caught.load(), 0);
+}
+
 }  // namespace

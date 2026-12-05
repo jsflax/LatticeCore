@@ -95,6 +95,10 @@ lattice::detail::LatticeCache& lattice::detail::LatticeCache::instance() {
     return *inst;
 }
 
+lattice::swift_lattice::~swift_lattice() {
+    detail::LatticeCache::instance().unregister_pointer(this);
+}
+
 // MARK: Dynamic Object
 namespace lattice {
 

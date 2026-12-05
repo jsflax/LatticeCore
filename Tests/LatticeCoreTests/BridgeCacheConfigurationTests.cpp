@@ -261,3 +261,61 @@ TEST(BridgeCacheConfiguration, DeferredSetupFailureReleasesOwnershipForSameHandl
     store->disconnect_sync();
     store->close();
 }
+
+TEST(BridgeCacheConfiguration, DestroyedInstancesEvictPtrCacheAndKeyCacheWithoutLeaking) {
+    TempDB tmp{"bridge_cache_ptr_reclaim"};
+    const auto schemas = cache_schemas();
+    auto& cache = lattice::detail::LatticeCache::instance();
+
+    // Seed an on-disk database so read-only / dynamic / strict-admission paths succeed.
+    {
+        lattice::swift_configuration seed_cfg(tmp.str());
+        auto seed = cache.get_or_create(seed_cfg, schemas);
+        cache_insert(*seed, schemas, "seed");
+        seed->close();
+    }
+
+    const size_t baseline_ptr = cache.ptr_cache_size();
+    const size_t baseline_key = cache.key_cache_size();
+
+    for (int i = 0; i < 64; ++i) {
+        // 1. Uncached independent connection (Swift attaching() / independentFor:)
+        {
+            lattice::swift_configuration cfg(tmp.str());
+            cfg.read_only = true;
+            auto uncached = cache.create_uncached(cfg, schemas);
+            ASSERT_EQ(cache.get_by_pointer(uncached.get()).get(), uncached.get());
+        }
+        // 2. Cached on-disk handle that drops out of scope
+        {
+            lattice::swift_configuration cfg(tmp.str());
+            cfg.busy_timeout_ms = 1000 + i;
+            auto cached = cache.get_or_create(cfg, schemas);
+            ASSERT_EQ(cache.get_by_pointer(cached.get()).get(), cached.get());
+        }
+        // 3. In-memory handle
+        {
+            lattice::swift_configuration mem_cfg(":memory:");
+            auto mem = cache.get_or_create(mem_cfg, schemas);
+            ASSERT_EQ(cache.get_by_pointer(mem.get()).get(), mem.get());
+        }
+        // 4. Dynamic read-only handle
+        {
+            lattice::swift_configuration dyn_cfg(tmp.str());
+            dyn_cfg.read_only = true;
+            lattice::cxx_error err(std::runtime_error(""));
+            auto dyn = lattice::swift_lattice_ref::create_dynamic(dyn_cfg, err);
+            ASSERT_TRUE(err.msg.empty()) << err.msg;
+#if LATTICE_HAS_FRT
+            ASSERT_NE(dyn, nullptr);
+            ASSERT_NE(cache.get_by_pointer(dyn->get()), nullptr);
+            delete dyn;
+#else
+            ASSERT_NE(cache.get_by_pointer(dyn.get()), nullptr);
+#endif
+        }
+    }
+
+    EXPECT_EQ(cache.ptr_cache_size(), baseline_ptr);
+    EXPECT_EQ(cache.key_cache_size(), baseline_key);
+}

@@ -3,6 +3,8 @@
 #define SQLITE_CORE 1
 #endif
 #include "TestHelpers.hpp"
+#include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <set>
@@ -449,4 +451,135 @@ TEST(BridgeCacheConfiguration, EvictConcurrentWithDestructionDoesNotCorruptKeyCa
 
     EXPECT_EQ(cache.ptr_cache_size(), baseline_ptr);
     EXPECT_EQ(cache.key_cache_size(), baseline_key);
+}
+
+// Regression (4.0.4 / 3.1.7): lattice_db constructors called
+// instance_registry::register_instance(path, this, guard_) BEFORE
+// setup_cross_process_notifier() (which queries AuditLog and throws db_error
+// on an uninitialized/empty file opened read_only) and start_audit_maintenance().
+// Because C++ does not run ~lattice_db() when a constructor throws, the freed
+// `this` stayed in instance_registry forever with guard_->alive == true. The
+// next writer commit on that path then walked for_each_alive() and called
+// pthread_mutex_lock(&invalidation_hooks_mutex_) on freed/reallocated heap
+// memory, simultaneously deadlocking the writer and corrupting the heap.
+TEST(BridgeCacheConfiguration, FailedReadOnlyOpenOnUninitializedFileDoesNotLeakInstanceRegistry) {
+    TempDB tmp{"bridge_failed_ro_open_uaf"};
+    const auto schemas = cache_schemas();
+    // Create a 0-byte file on disk (as happens right after a concurrent writer's
+    // sqlite3_open_v2 before ensure_tables() commits AuditLog).
+    {
+        std::FILE* f = std::fopen(tmp.str().c_str(), "wb");
+        ASSERT_NE(f, nullptr);
+        std::fclose(f);
+    }
+
+    const int64_t alive_before = lattice::lattice_db::alive_count().load(std::memory_order_relaxed);
+
+    for (int i = 0; i < 8; ++i) {
+        lattice::configuration core_ro(tmp.str());
+        core_ro.read_only = true;
+        core_ro.busy_timeout_ms = 500;
+        EXPECT_THROW((lattice::lattice_db(core_ro)), lattice::db_error);
+
+        lattice::swift_configuration ro_cfg(tmp.str());
+        ro_cfg.read_only = true;
+        ro_cfg.busy_timeout_ms = 500;
+        lattice::cxx_error err(std::runtime_error(""));
+        auto ref = lattice::swift_lattice_ref::create(ro_cfg, schemas, err);
+        EXPECT_FALSE(err.msg.empty());
+#if LATTICE_HAS_FRT
+        delete ref;
+#endif
+    }
+
+    // Overwrite recently freed heap slots with non-zero bytes so any dangling
+    // lattice_db* in instance_registry hits garbage at invalidation_hooks_mutex_.
+    std::vector<std::vector<uint8_t>> poison;
+    poison.reserve(32);
+    for (int i = 0; i < 32; ++i) {
+        poison.emplace_back(sizeof(lattice::swift_lattice), 0xA5);
+    }
+
+    int zombie_entries = 0;
+    lattice::instance_registry::instance().for_each_alive(
+        tmp.str(), [&](lattice::lattice_db*) { ++zombie_entries; });
+    EXPECT_EQ(zombie_entries, 0) << "failed constructor leaked dangling lattice_db* into instance_registry";
+    EXPECT_EQ(lattice::lattice_db::alive_count().load(std::memory_order_relaxed), alive_before)
+        << "failed constructor leaked alive_count()";
+
+    // Opening a real writer on the same path and committing must not touch freed
+    // memory or deadlock in fire_invalidation_hooks_local().
+    if (zombie_entries == 0) {
+        auto& cache = lattice::detail::LatticeCache::instance();
+        lattice::swift_configuration rw_cfg(tmp.str());
+        auto writer = cache.get_or_create(rw_cfg, schemas);
+        ASSERT_NE(writer, nullptr);
+        cache_insert(*writer, schemas, "after_failed_ro");
+        writer->close();
+    }
+}
+
+TEST(BridgeCacheConfiguration, ConcurrentReadOnlyProbeDuringInitialWriteOpenDoesNotLeakOrCorrupt) {
+    const auto schemas = cache_schemas();
+    auto& cache = lattice::detail::LatticeCache::instance();
+    const int64_t alive_before = lattice::lattice_db::alive_count().load(std::memory_order_relaxed);
+
+    for (int round = 0; round < 16; ++round) {
+        TempDB tmp{"bridge_concurrent_ro_probe_" + std::to_string(round)};
+        std::atomic<bool> writer_done{false};
+
+        std::thread reader([&]() {
+            while (!writer_done.load(std::memory_order_acquire)) {
+                if (std::filesystem::exists(tmp.str())) {
+                    lattice::swift_configuration ro_cfg(tmp.str());
+                    ro_cfg.read_only = true;
+                    ro_cfg.busy_timeout_ms = 500;
+                    lattice::cxx_error err(std::runtime_error(""));
+                    auto ref = lattice::swift_lattice_ref::create(ro_cfg, schemas, err);
+#if LATTICE_HAS_FRT
+                    delete ref;
+#endif
+                }
+                std::this_thread::yield();
+            }
+        });
+
+        {
+            struct JoinGuard {
+                std::atomic<bool>& done;
+                std::thread& t;
+                ~JoinGuard() {
+                    done.store(true, std::memory_order_release);
+                    if (t.joinable()) t.join();
+                }
+            } join_guard{writer_done, reader};
+
+            lattice::swift_configuration rw_cfg(tmp.str());
+            rw_cfg.busy_timeout_ms = 2000;
+            std::shared_ptr<lattice::swift_lattice> writer;
+            // A concurrent read-only open on a 0-byte file can transiently fail
+            // SQLite's initial `PRAGMA journal_mode = WAL` with SQLITE_IOERR/BUSY
+            // (which also exercises ctor rollback on the writer side). Retry until
+            // WAL bootstrap settles.
+            for (int attempt = 0; attempt < 20 && !writer; ++attempt) {
+                try {
+                    writer = cache.get_or_create(rw_cfg, schemas);
+                } catch (const lattice::db_error&) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            }
+            ASSERT_NE(writer, nullptr);
+            cache_insert(*writer, schemas, "hello_" + std::to_string(round));
+            writer_done.store(true, std::memory_order_release);
+            reader.join();
+            writer->close();
+        }
+
+        int leaked = 0;
+        lattice::instance_registry::instance().for_each_alive(
+            tmp.str(), [&](lattice::lattice_db*) { ++leaked; });
+        EXPECT_EQ(leaked, 0) << "round " << round << " leaked instance_registry entry";
+    }
+
+    EXPECT_EQ(lattice::lattice_db::alive_count().load(std::memory_order_relaxed), alive_before);
 }

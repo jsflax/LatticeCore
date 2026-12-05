@@ -3,6 +3,9 @@
 #define SQLITE_CORE 1
 #endif
 #include "TestHelpers.hpp"
+#include <iostream>
+#include <map>
+#include <set>
 #include <lattice.hpp>
 #include <dynamic_object.hpp>
 
@@ -318,4 +321,61 @@ TEST(BridgeCacheConfiguration, DestroyedInstancesEvictPtrCacheAndKeyCacheWithout
 
     EXPECT_EQ(cache.ptr_cache_size(), baseline_ptr);
     EXPECT_EQ(cache.key_cache_size(), baseline_key);
+}
+
+// Regression (3.1.5): since 3.1.4 frees destroyed swift_lattice storage, a new
+// instance can be allocated at a destroyed instance's address. Identity used by
+// Swift (`swift_lattice_ref::hash_value()` -> `identityHash`, which keys
+// read-scope shape caches and generation coordinators) must never be recycled,
+// or a fresh handle inherits a destroyed handle's cached query results.
+TEST(BridgeCacheConfiguration, InstanceIdentityIsNeverReusedAfterAddressReuse) {
+    TempDB tmp{"bridge_cache_identity_reuse"};
+    const auto schemas = cache_schemas();
+    auto& cache = lattice::detail::LatticeCache::instance();
+    {
+        lattice::swift_configuration seed_cfg(tmp.str());
+        auto seed = cache.get_or_create(seed_cfg, schemas);
+        cache_insert(*seed, schemas, "seed");
+        seed->close();
+    }
+
+    std::set<uint64_t> seen_ids;
+    std::map<const void*, uint64_t> destroyed_by_address;
+    bool observed_address_reuse = false;
+    for (int i = 0; i < 256; ++i) {
+        lattice::swift_configuration cfg(tmp.str());
+        cfg.read_only = true;
+        auto inst = cache.create_uncached(cfg, schemas);
+        const void* address = inst.get();
+        const uint64_t id = inst->instance_id();
+        ASSERT_NE(id, 0u);
+        EXPECT_TRUE(seen_ids.insert(id).second) << "instance id " << id << " was reused";
+        auto prior = destroyed_by_address.find(address);
+        if (prior != destroyed_by_address.end()) {
+            observed_address_reuse = true;
+            EXPECT_NE(prior->second, id) << "reused address inherited a destroyed instance's identity";
+        }
+        destroyed_by_address[address] = id;
+    }
+    // Not required for correctness, but logged so the test's power is visible.
+    std::cout << "[identity-reuse] observed address reuse: " << (observed_address_reuse ? "yes" : "no") << std::endl;
+
+    // The Swift-facing ref reports the instance id, and every ref to the same
+    // instance agrees.
+    lattice::swift_configuration ref_cfg(tmp.str());
+    auto* a = lattice::swift_lattice_ref::create(ref_cfg, schemas);
+    auto* b = lattice::swift_lattice_ref::create(ref_cfg, schemas);
+#if LATTICE_HAS_FRT
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    EXPECT_EQ(a->hash_value(), static_cast<int64_t>(a->get()->instance_id()));
+    EXPECT_EQ(a->hash_value(), b->hash_value());
+    a->get()->close();
+    delete a;
+    delete b;
+#else
+    EXPECT_EQ(a.hash_value(), static_cast<int64_t>(a.get()->instance_id()));
+    EXPECT_EQ(a.hash_value(), b.hash_value());
+    a.get()->close();
+#endif
 }

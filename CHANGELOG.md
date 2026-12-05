@@ -1,5 +1,29 @@
 # Changelog
 
+## [3.1.5] - 2026-12-05
+
+### Fixed
+
+- `swift_lattice_ref::hash_value()` (Swift `LatticeBackend.identityHash`) now
+  returns a process-unique, never-reused `swift_lattice::instance_id()` instead
+  of the instance address. 3.1.4 started freeing destroyed `swift_lattice`
+  storage, so a new handle could be allocated at a destroyed handle's address
+  and inherit its identity. Identity-keyed Swift caches — notably
+  `Lattice.withCurrentReadScope`'s per-scope query-shape cache and
+  `probedStores` — could then serve the destroyed handle's cached results to the
+  new handle (e.g. a `where key == K` lookup returning stale `nil`, followed by a
+  `UNIQUE constraint failed` insert). Regression test
+  `BridgeCacheConfiguration.InstanceIdentityIsNeverReusedAfterAddressReuse`.
+
+## [3.1.4] - 2026-12-04
+
+### Fixed
+
+- Destroyed `swift_lattice` instances unregister from `ptr_cache_` (and sweep
+  expired `key_cache_` entries), and allocation no longer fuses the ~5 KB
+  instance with its `shared_ptr` control block, fixing an unbounded slab leak
+  (`std::__shared_ptr_emplace<swift_lattice>`) under handle churn.
+
 ## [3.1.3] - 2026-11-22
 
 ### Added

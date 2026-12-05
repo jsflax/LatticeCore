@@ -4,6 +4,7 @@
 
 #include <LatticeCore.hpp>
 #include <bridging.hpp>
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <chrono>
@@ -694,7 +695,19 @@ public:
         return out;
     }
 
+    /// Process-unique, never-reused identity for this instance. Unlike the
+    /// object address, it cannot be recycled by a later allocation after this
+    /// instance is destroyed, so identity-keyed caches (Swift `identityHash`,
+    /// read-scope shape caches, coordinator registries) can never alias a
+    /// destroyed handle onto a new one.
+    uint64_t instance_id() const noexcept { return instance_id_; }
+
 private:
+    static uint64_t next_instance_id() noexcept {
+        static std::atomic<uint64_t> next{1};
+        return next.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t instance_id_ = next_instance_id();
     /// Best-effort schema reconstruction for databases written before the
     /// snapshot existed. Enumerates user tables from sqlite_master, reads column
     /// types via PRAGMA table_info, and detects link / vec / fts / geo sidecars.
@@ -3846,8 +3859,12 @@ public:
     bool valid() const SWIFT_NAME(isValid()) { return impl_ != nullptr; }
 
     // const so it's callable on a `let` value-type ref on the iOS path.
+    // Identity of the underlying swift_lattice. Uses the process-unique
+    // instance id rather than the address: since 3.1.4 frees destroyed
+    // instances, an address can be reused by a new handle and would alias
+    // identity-keyed caches onto stale state.
     int64_t hash_value() const {
-        return reinterpret_cast<intptr_t>(impl_.get());
+        return impl_ ? static_cast<int64_t>(impl_->instance_id()) : 0;
     }
 
     std::string path() const {

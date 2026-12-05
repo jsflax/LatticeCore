@@ -1,5 +1,32 @@
 # Changelog
 
+## [4.0.4] - 2026-12-05
+
+### Fixed
+
+- Added RAII constructor rollback cleanup (`ctor_rollback_guard` /
+  `rollback_partial_construction()`) to all three `lattice_db` constructors.
+  Previously, if a constructor threw after `instance_registry::register_instance()`
+  (most notably when a `read_only` open raced a concurrent writer creating a new
+  SQLite file and `setup_cross_process_notifier()` threw `no such table: AuditLog`),
+  C++ skipped `~lattice_db()`, leaving the freed `lattice_db*` permanently in
+  `instance_registry` with `guard_->alive == true` (and leaking the cross-process
+  notifier thread and `alive_count()`). The next writer commit on that path then
+  called `fire_invalidation_hooks_local()` (`pthread_mutex_lock`) on freed/reused
+  heap memory, causing glibc `malloc(): unsorted double linked list corrupted`
+  and writer deadlocks. Regression tests
+  `BridgeCacheConfiguration.FailedReadOnlyOpenOnUninitializedFileDoesNotLeakInstanceRegistry`
+  and `BridgeCacheConfiguration.ConcurrentReadOnlyProbeDuringInitialWriteOpenDoesNotLeakOrCorrupt`.
+
+## [4.0.3] - 2026-12-05
+
+### Fixed
+
+- Fixed re-entrant `key_cache_` iterator invalidation in `LatticeCache::evict()`
+  by retaining locked `shared_ptr`s and retired keys until after `mutex_` unlocks,
+  and made `LatticeBridge.hpp` `last_error_` `static thread_local`. Regression test
+  `BridgeCacheConfiguration.EvictConcurrentWithDestructionDoesNotCorruptKeyCache`.
+
 ## [4.0.2] - 2026-12-05
 
 ### Fixed

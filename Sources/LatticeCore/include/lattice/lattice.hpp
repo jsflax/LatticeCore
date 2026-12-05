@@ -964,6 +964,31 @@ struct audit_read_fence {
 };
 
 class lattice_db {
+private:
+    // Exception-safety guard for lattice_db constructors. Because C++ does not
+    // invoke ~lattice_db() when a constructor throws, any throw after
+    // register_instance(), setup_sync_if_configured(), setup_ipc_if_configured(),
+    // setup_cross_process_notifier(), or alive_count()++ would otherwise leak a
+    // dangling `this` into instance_registry (with guard_->alive == true!),
+    // causing UAF / heap corruption / deadlock on the next for_each_alive() for
+    // that path, and leak the cross-process notifier and background threads.
+    struct ctor_rollback_guard {
+        lattice_db* self;
+        bool registered = false;
+        bool counted_alive = false;
+        bool armed = true;
+
+        explicit ctor_rollback_guard(lattice_db* s) noexcept : self(s) {}
+        ctor_rollback_guard(const ctor_rollback_guard&) = delete;
+        ctor_rollback_guard& operator=(const ctor_rollback_guard&) = delete;
+
+        ~ctor_rollback_guard() noexcept {
+            if (armed) self->rollback_partial_construction(registered, counted_alive);
+        }
+        void commit() noexcept { armed = false; }
+    };
+    void rollback_partial_construction(bool registered, bool counted_alive) noexcept;
+
 public:
     // Construct with path (uses default scheduler, no sync)
     explicit lattice_db(const std::string& path)
@@ -971,12 +996,15 @@ public:
         , db_(std::make_shared<database>(path, database::open_mode::read_write))
         , read_db_(!configuration::path_is_memory(path) ? std::make_shared<database>(path, database::open_mode::read_only) : nullptr)
         , scheduler_(std::make_shared<immediate_scheduler>()) {
+        ctor_rollback_guard rollback{this};
         setup_store_write_gate();
         ensure_tables();
         setup_change_hook();
         instance_registry::instance().register_instance(config_.path, this, guard_);
+        rollback.registered = true;
         adopt_path_wal_eviction_threshold();
         setup_cross_process_notifier();
+        rollback.commit();
     }
 
     // Construct in-memory (uses default scheduler, no sync)
@@ -985,12 +1013,15 @@ public:
         , db_(std::make_shared<database>(":memory:", database::open_mode::read_write))
         , read_db_(nullptr)  // In-memory DB can't have separate read connection
         , scheduler_(std::make_shared<immediate_scheduler>()) {
+        ctor_rollback_guard rollback{this};
         setup_store_write_gate();
         ensure_tables();
         setup_change_hook();
         instance_registry::instance().register_instance(config_.path, this, guard_);
+        rollback.registered = true;
         adopt_path_wal_eviction_threshold();
         setup_cross_process_notifier();
+        rollback.commit();
     }
 
     // Construct with full configuration (including optional sync)
@@ -1041,6 +1072,7 @@ public:
         , xproc_read_db_(!config.is_in_memory() && !config.read_only && config.required_existing_schema_version == 0 ?
                          std::make_shared<database>(config.path, database::open_mode::read_only, config.busy_timeout_ms, config.private_sync_cancellation) : nullptr)
         , scheduler_(config.sched ? config.sched : std::make_shared<immediate_scheduler>()) {
+        ctor_rollback_guard rollback{this};
         // Update config_.path to the resolved path so instance_registry keys match
         // between the main db and sync db (both use "file::memory:?cache=shared").
         config_.path = resolve_path(config);
@@ -1067,13 +1099,17 @@ public:
             }
         }
         auto n = alive_count().fetch_add(1, std::memory_order_relaxed) + 1;
+        rollback.counted_alive = true;
         LOG_INFO("lattice_db", "CREATED (this=%p, path=%s, ipc=%d, sync=%d, alive=%lld)",
                  (void*)this, config.path.c_str(), config.is_ipc_enabled() ? 1 : 0,
                  config.is_sync_enabled() ? 1 : 0, (long long)n);
         LOG_DEBUG("lattice_db", "ctor start path=%s read_only=%d", config.path.c_str(), config.read_only);
         // The Swift constructor completes its fingerprint check under THIS transaction before
         // publishing hooks, instance registration or any lifecycle work.
-        if (strict_admission_pending_) return;
+        if (strict_admission_pending_) {
+            rollback.commit();
+            return;
+        }
         if (config.required_existing_schema_version != 0) strict_admission_complete_ = true;
         if (!config.read_only) {
             LOG_DEBUG("lattice_db", "ensure_tables");
@@ -1094,11 +1130,13 @@ public:
         }
         LOG_DEBUG("lattice_db", "register_instance");
         instance_registry::instance().register_instance(config_.path, this, guard_);
+        rollback.registered = true;
         adopt_path_wal_eviction_threshold();
         LOG_DEBUG("lattice_db", "setup_cross_process_notifier");
         setup_cross_process_notifier();
         if (config.required_existing_schema_version == 0) start_audit_maintenance();
         LOG_DEBUG("lattice_db", "ctor done");
+        rollback.commit();
     }
 
     /// Best-effort repair at open: collapse entries acknowledged by every
@@ -11645,6 +11683,33 @@ inline void lattice_db::close() {
     if (writer) writer->close();
     if (reader) reader->close();
     if (xproc) xproc->close();
+}
+
+inline void lattice_db::rollback_partial_construction(bool registered, bool counted_alive) noexcept {
+    try {
+        closed_.store(true, std::memory_order_seq_cst);
+        guard_->alive.store(false, std::memory_order_seq_cst);
+        const int own_holds = instance_guard::tls_depth(guard_.get());
+        while (guard_->notify_refcount.load(std::memory_order_seq_cst) > own_holds) {
+            std::this_thread::yield();
+        }
+        try { clear_sync_v2_bridge(); } catch (...) {}
+        try { teardown_sync(/*fire_handoff=*/false); } catch (...) {}
+        try { retire_all_read_generations(); } catch (...) {}
+        // Deliberately do NOT shut down scheduler_: failed construction never
+        // took lifecycle ownership of a caller-supplied scheduler.
+        if (registered) {
+            try { instance_registry::instance().unregister_instance(config_.path, this); } catch (...) {}
+            shared_xproc_notifier_ = nullptr;
+        }
+        if (db_) { try { db_->close(); } catch (...) {} }
+        if (read_db_) { try { read_db_->close(); } catch (...) {} }
+        if (xproc_read_db_) { try { xproc_read_db_->close(); } catch (...) {} }
+        if (counted_alive) {
+            alive_count().fetch_sub(1, std::memory_order_relaxed);
+        }
+    } catch (...) {
+    }
 }
 
 inline lattice_db::~lattice_db() {

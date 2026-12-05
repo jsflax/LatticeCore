@@ -3740,15 +3740,24 @@ template <typename ConfigT>
         void unregister_pointer(swift_lattice* ptr) noexcept {
             if (!ptr) return;
             try {
-                std::lock_guard<std::recursive_mutex> lock(mutex_);
-                auto it = ptr_cache_.find(ptr);
-                if (it != ptr_cache_.end() && it->second.expired()) {
-                    ptr_cache_.erase(it);
+                // Move retired keys out before destroying them outside mutex_ so
+                // dropping a key's scheduler shared_ptr never runs under mutex_.
+                std::vector<LatticeRefCacheKey> retired_keys;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(mutex_);
+                    auto it = ptr_cache_.find(ptr);
+                    if (it != ptr_cache_.end() && it->second.expired()) {
+                        ptr_cache_.erase(it);
+                    }
+                    auto new_end = std::remove_if(
+                        key_cache_.begin(), key_cache_.end(),
+                        [](const auto& entry) { return entry.second.expired(); });
+                    retired_keys.reserve(static_cast<size_t>(std::distance(new_end, key_cache_.end())));
+                    for (auto cur = new_end; cur != key_cache_.end(); ++cur) {
+                        retired_keys.push_back(std::move(cur->first));
+                    }
+                    key_cache_.erase(new_end, key_cache_.end());
                 }
-                key_cache_.erase(
-                    std::remove_if(key_cache_.begin(), key_cache_.end(),
-                                   [](const auto& entry) { return entry.second.expired(); }),
-                    key_cache_.end());
             } catch (...) {
             }
         }
@@ -3763,25 +3772,37 @@ template <typename ConfigT>
             return key_cache_.size();
         }
 
-        /// Remove a swift_lattice from both caches so subsequent get_or_create()
+        /// Remove a swift_lattice from key_cache_ so subsequent get_or_create()
         /// for the same path creates a fresh instance.
         void evict(swift_lattice* ptr) {
-            std::lock_guard<std::recursive_mutex> lock(mutex_);
-            // Remove from key_cache_ so a subsequent open on the same path/schema
-            // creates a fresh instance (match by shared_ptr identity).
-            for (auto it = key_cache_.begin(); it != key_cache_.end(); ++it) {
-                if (auto sp = it->second.lock()) {
-                    if (sp.get() == ptr) {
-                        key_cache_.erase(it);
-                        break;
+            // Retain every locked shared_ptr (and any erased key) until AFTER mutex_
+            // is unlocked. Dropping the last external shared_ptr to an unrelated
+            // swift_lattice inside the key_cache_ loop would re-enter
+            // unregister_pointer() on this recursive_mutex, shrink key_cache_
+            // underneath the active iterator `it`, and walk past key_cache_.end()
+            // into adjacent heap memory.
+            std::vector<std::shared_ptr<swift_lattice>> keep_alive;
+            std::vector<LatticeRefCacheKey> retired_keys;
+            {
+                std::lock_guard<std::recursive_mutex> lock(mutex_);
+                keep_alive.reserve(key_cache_.size());
+                // Remove from key_cache_ so a subsequent open on the same path/schema
+                // creates a fresh instance (match by shared_ptr identity).
+                for (auto it = key_cache_.begin(); it != key_cache_.end(); ++it) {
+                    if (auto sp = it->second.lock()) {
+                        keep_alive.push_back(sp);
+                        if (sp.get() == ptr) {
+                            retired_keys.push_back(std::move(it->first));
+                            key_cache_.erase(it);
+                            break;
+                        }
                     }
                 }
             }
             // Do NOT erase ptr_cache_[ptr]: the instance may still be alive (Swift
             // holds a ref) and a concurrent reader's managed objects resolve the
             // lattice via get_by_pointer(). The weak_ptr expires when the instance
-            // is destroyed and is reaped lazily by get_by_pointer (same invariant
-            // the migration path in get_or_create relies on).
+            // is destroyed and is reaped by unregister_pointer() / get_by_pointer().
         }
 
     private:

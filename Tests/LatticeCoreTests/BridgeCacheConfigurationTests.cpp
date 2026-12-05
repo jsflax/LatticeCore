@@ -379,3 +379,74 @@ TEST(BridgeCacheConfiguration, InstanceIdentityIsNeverReusedAfterAddressReuse) {
     a.get()->close();
 #endif
 }
+
+// Regression (4.0.3 / 3.1.6): LatticeCache::evict() locks weak_ptrs while
+// iterating key_cache_ under recursive mutex_. If another thread drops the
+// last external shared_ptr to an unrelated swift_lattice during that lock
+// window, dropping the temporary shared_ptr inside the loop runs
+// ~swift_lattice() -> unregister_pointer() -> key_cache_.erase(remove_if...),
+// shrinking key_cache_ underneath the active iterator and walking past end().
+TEST(BridgeCacheConfiguration, EvictConcurrentWithDestructionDoesNotCorruptKeyCache) {
+    TempDB tmp{"bridge_cache_evict_race"};
+    const auto schemas = cache_schemas();
+    auto& cache = lattice::detail::LatticeCache::instance();
+    {
+        lattice::swift_configuration seed_cfg(tmp.str());
+        auto seed = cache.get_or_create(seed_cfg, schemas);
+        cache_insert(*seed, schemas, "seed");
+        seed->close();
+    }
+
+    const size_t baseline_ptr = cache.ptr_cache_size();
+    const size_t baseline_key = cache.key_cache_size();
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> workers;
+    // Drop cached handles rapidly while evict() scans key_cache_ end-to-end.
+    for (int t = 0; t < 3; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int i = 0; i < 80; ++i) {
+                lattice::swift_configuration cfg(tmp.str());
+                cfg.read_only = true;
+                cfg.busy_timeout_ms = 2000 + t * 1000 + i;
+                auto inst = cache.get_or_create(cfg, schemas);
+                ASSERT_NE(inst, nullptr);
+                // Yield briefly so evict() overlaps with the last shared_ptr drop.
+                if ((i & 3) == 0) std::this_thread::yield();
+                inst.reset();
+            }
+        });
+    }
+
+    std::thread evictor([&]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            cache.evict(nullptr);
+            std::this_thread::yield();
+        }
+    });
+
+    // Also hammer concurrent open failures to verify thread-safe last_error_.
+    std::vector<std::thread> failers;
+    for (int t = 0; t < 2; ++t) {
+        failers.emplace_back([&, t]() {
+            for (int i = 0; i < 40; ++i) {
+                lattice::swift_configuration bad_cfg("/nonexistent_lattice_dir_403/sub/db_" +
+                                                     std::to_string(t) + "_" + std::to_string(i) + ".sqlite");
+                lattice::cxx_error err(std::runtime_error(""));
+                auto ref = lattice::swift_lattice_ref::create(bad_cfg, schemas, err);
+                EXPECT_FALSE(err.msg.empty());
+#if LATTICE_HAS_FRT
+                delete ref;
+#endif
+            }
+        });
+    }
+
+    for (auto& w : workers) w.join();
+    stop.store(true, std::memory_order_relaxed);
+    evictor.join();
+    for (auto& f : failers) f.join();
+
+    EXPECT_EQ(cache.ptr_cache_size(), baseline_ptr);
+    EXPECT_EQ(cache.key_cache_size(), baseline_key);
+}

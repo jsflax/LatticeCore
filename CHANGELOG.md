@@ -1,5 +1,18 @@
 # Changelog
 
+## [4.0.2] - 2026-12-05
+
+### Fixed
+
+- `swift_lattice_ref::hash_value()` (Swift `LatticeBackend.identityHash`) now
+  returns a process-unique, never-reused `swift_lattice::instance_id()` instead
+  of the instance address. 4.0.1 started freeing destroyed `swift_lattice`
+  storage, so a new handle could be allocated at a destroyed handle's address
+  and inherit its identity, letting identity-keyed Swift caches (notably
+  `Lattice.withCurrentReadScope`'s per-scope query-shape cache) serve stale
+  results to the new handle. Regression test
+  `BridgeCacheConfiguration.InstanceIdentityIsNeverReusedAfterAddressReuse`.
+
 ## [3.1.3] - 2026-11-22
 
 ### Added

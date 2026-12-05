@@ -126,7 +126,7 @@ std::optional<swift_configuration::SchemaPair> to_optional<swift_configuration::
 class swift_lattice;
 class swift_lattice_ref;
 
-static std::optional<cxx_error> last_error_;
+static thread_local std::optional<cxx_error> last_error_;
 
 // Swift-interop only (Apple blocks). Non-blocks compilers — the WASM
 // build — never call this; Swift is not in that graph.

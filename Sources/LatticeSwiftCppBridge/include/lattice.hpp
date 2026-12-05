@@ -3546,7 +3546,9 @@ template <typename ConfigT>
             if (config.required_existing_schema_version != 0) {
                 // Disk admission can wait for a writer. Never hold the global cache mutex across it,
                 // and never key-cache a strict handle: each call must admit the currently opened file.
-                auto instance = std::make_shared<swift_lattice>(config, schemas);
+                // Separate allocation from the shared_ptr control block so no weak_ptr
+                // can ever pin the ~5 KB swift_lattice storage after destruction.
+                std::shared_ptr<swift_lattice> instance(new swift_lattice(config, schemas));
                 register_pointer(instance);
                 return instance;
             }
@@ -3604,7 +3606,7 @@ template <typename ConfigT>
                     if (it->first == key) { key_cache_.erase(it); break; }
                 }
                 LOG_DEBUG("LatticeCache", "Creating new in-memory swift_lattice for path=%s", config.path.c_str());
-                auto inst = std::make_shared<swift_lattice>(config, schemas);
+                std::shared_ptr<swift_lattice> inst(new swift_lattice(config, schemas));
                 LOG_DEBUG("LatticeCache", "swift_lattice created, ptr=%p", inst.get());
                 key_cache_.emplace_back(key, inst);
                 ptr_cache_[inst.get()] = inst;
@@ -3656,7 +3658,7 @@ template <typename ConfigT>
             LOG_DEBUG("LatticeCache", "Creating new swift_lattice for path=%s", config.path.c_str());
             std::shared_ptr<swift_lattice> inst;
             try {
-                inst = std::make_shared<swift_lattice>(config, schemas);
+                inst.reset(new swift_lattice(config, schemas));
             } catch (...) {
                 // Erase the in-flight marker FIRST so it can never linger as a
                 // poison entry, then propagate the failure to any waiters.
@@ -3702,7 +3704,7 @@ template <typename ConfigT>
         /// the subsequent ATTACH would mutate the parent's own connection.
         std::shared_ptr<swift_lattice> create_uncached(const swift_configuration& config,
                                                        const SchemaVector& schemas) {
-            auto inst = std::make_shared<swift_lattice>(config, schemas);
+            std::shared_ptr<swift_lattice> inst(new swift_lattice(config, schemas));
             register_pointer(inst);
             return inst;
         }
@@ -3716,6 +3718,36 @@ template <typename ConfigT>
             if (!inst) return;
             std::lock_guard<std::recursive_mutex> lock(mutex_);
             ptr_cache_[inst.get()] = inst;
+        }
+
+        /// Unregister a destroyed swift_lattice from ptr_cache_ (and sweep expired
+        /// key_cache_ entries) so expired weak_ptrs never accumulate or pin control blocks.
+        /// Called from ~swift_lattice(), where the strong refcount is already 0 and the
+        /// address cannot be reused by a new allocation until ~swift_lattice() returns.
+        void unregister_pointer(swift_lattice* ptr) noexcept {
+            if (!ptr) return;
+            try {
+                std::lock_guard<std::recursive_mutex> lock(mutex_);
+                auto it = ptr_cache_.find(ptr);
+                if (it != ptr_cache_.end() && it->second.expired()) {
+                    ptr_cache_.erase(it);
+                }
+                key_cache_.erase(
+                    std::remove_if(key_cache_.begin(), key_cache_.end(),
+                                   [](const auto& entry) { return entry.second.expired(); }),
+                    key_cache_.end());
+            } catch (...) {
+            }
+        }
+
+        size_t ptr_cache_size() const {
+            std::lock_guard<std::recursive_mutex> lock(mutex_);
+            return ptr_cache_.size();
+        }
+
+        size_t key_cache_size() const {
+            std::lock_guard<std::recursive_mutex> lock(mutex_);
+            return key_cache_.size();
         }
 
         /// Remove a swift_lattice from both caches so subsequent get_or_create()
@@ -3760,7 +3792,7 @@ template <typename ConfigT>
         // is already published in `ptr_cache_` (that's how `for_each_alive`
         // found it). The on-disk path builds OUTSIDE the lock (see in_flight_),
         // so for that path mutex_ is only held for short map operations.
-        std::recursive_mutex mutex_;
+        mutable std::recursive_mutex mutex_;
         std::vector<std::pair<LatticeRefCacheKey, std::weak_ptr<swift_lattice>>> key_cache_;
         std::unordered_map<swift_lattice*, std::weak_ptr<swift_lattice>> ptr_cache_;
         // On-disk construction-in-progress markers. A thread building a given key
@@ -4687,7 +4719,7 @@ private:
             throw db_error("Existing schema admission requires a complete typed schema");
         swift_configuration cfg = config;
         cfg.read_only = true;
-        auto impl = std::make_shared<swift_lattice>(std::move(cfg));
+        std::shared_ptr<swift_lattice> impl(new swift_lattice(std::move(cfg)));
         // Register so managed objects hydrated from queries can resolve their
         // owning lattice. Bare make_shared deliberately bypasses the keyed cache.
         detail::LatticeCache::instance().register_pointer(impl);

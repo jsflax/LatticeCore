@@ -2259,6 +2259,7 @@ void clear_and_disconnect_sync_v2(std::shared_ptr<synchronizer_v2>& sync) noexce
 
 swift_lattice::~swift_lattice() {
     teardown_sync_v2_and_scoped_observers();
+    detail::LatticeCache::instance().unregister_pointer(this);
 }
 
 void swift_lattice::teardown_sync_v2_and_scoped_observers() noexcept {

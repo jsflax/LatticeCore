@@ -316,7 +316,6 @@ TEST(ScopedStorage, Epoch9ToEpoch10MigrationBackfillsOrdScopeKeyAndUpgradesUniqu
     }
 
     // Reopen with Epoch 10 LatticeCore
-    int64_t upgraded_cookie = 0;
     {
         lattice::lattice_db db{lattice::configuration(tmp.str())};
 
@@ -428,14 +427,21 @@ TEST(ScopedStorage, Epoch9ToEpoch10MigrationBackfillsOrdScopeKeyAndUpgradesUniqu
         EXPECT_EQ(p2_reloaded->children[0]->label.detach(), "p2-first");
         EXPECT_EQ(p2_reloaded->children[1]->label.detach(), "p2-second");
         EXPECT_EQ(p2_reloaded->children[2]->label.detach(), "p2-third");
+    }
 
-        upgraded_cookie = scalar_count(db.db(), "PRAGMA schema_version");
+    // Settle post-dynamic-table fingerprint and any one-time `PRAGMA optimize`
+    // (`sqlite_stat1` creation on close under SQLite 3.45+), then verify a
+    // subsequent reopen hits the true write-free fast path (schema cookie unchanged).
+    int64_t settled_cookie = 0;
+    {
+        lattice::lattice_db db{lattice::configuration(tmp.str())};
+        settled_cookie = scalar_count(db.db(), "PRAGMA schema_version");
     }
 
     // Reopening again hits the write-free fast path (schema cookie unchanged)
     {
         lattice::lattice_db db{lattice::configuration(tmp.str())};
-        EXPECT_EQ(scalar_count(db.db(), "PRAGMA schema_version"), upgraded_cookie);
+        EXPECT_EQ(scalar_count(db.db(), "PRAGMA schema_version"), settled_cookie);
     }
 }
 

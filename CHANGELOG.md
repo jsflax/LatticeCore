@@ -1,5 +1,16 @@
 # Changelog
 
+## [4.0.5] - 2026-12-05
+
+### Fixed
+
+- Fixed `ScopedStorage.Epoch9ToEpoch10MigrationBackfillsOrdScopeKeyAndUpgradesUnique`
+  on Linux (Ubuntu Noble SQLite 3.45.1), where `~database()`'s one-time
+  `PRAGMA optimize` created `sqlite_stat1` during close after the test captured
+  `PRAGMA schema_version`, and post-ctor dynamic-table migration DDL had not yet
+  settled the schema fingerprint marker. The test now settles the post-migration
+  fingerprint before asserting the write-free reopen fast path.
+
 ## [4.0.4] - 2026-12-05
 
 ### Fixed

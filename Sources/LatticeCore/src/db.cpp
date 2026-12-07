@@ -8,6 +8,7 @@
 #include <chrono>
 #include <exception>
 #include <memory>
+#include <optional>
 
 namespace lattice {
 
@@ -520,21 +521,39 @@ int64_t database::changes() const {
 primary_key_t database::execute_statement(const char* sql,
         const std::vector<column_value_t>& params, const char** tail, bool returning_rowid,
         const char* prepare_error, const char* step_error) {
-    wait_for_foreign_exclusive_writer();
     primary_key_t rowid = 0;
     bool prepare_failed = false;
     std::string error;
     int rc = SQLITE_OK;
     try {
-        statement_scope scope(*this);
-        rc = sqlite3_prepare_v2(db_, sql, -1, &scope.statement, tail);
+        // Lock order: wait_for_foreign_exclusive_writer() BEFORE sqlite3_db_mutex
+        // (statement_scope). Never sleep on exclusive_cv_ while already holding
+        // sqlite3_db_mutex — doing so deadlocks (AB-BA) with an active exclusive
+        // writer calling execute_statement() (e.g. synchronizer_v2::handle_bootstrap_end
+        // racing concurrent ensure_sync_v2_tables / multi-statement database::execute).
+        std::optional<statement_scope> scope;
+        if (statement_scope::active_for(db_)) {
+            scope.emplace(*this);
+        } else {
+            for (;;) {
+                wait_for_foreign_exclusive_writer();
+                scope.emplace(*this);
+                const auto owner = exclusive_owner_.load(std::memory_order_acquire);
+                if (owner == std::thread::id{} || owner == std::this_thread::get_id() ||
+                    closed_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                scope.reset();
+            }
+        }
+        rc = sqlite3_prepare_v2(db_, sql, -1, &scope->statement, tail);
         prepare_failed = rc != SQLITE_OK;
-        if (rc == SQLITE_OK && scope.statement) {
+        if (rc == SQLITE_OK && scope->statement) {
             int index = 1;
-            for (const auto& value : params) bind_value(scope.statement, index++, value);
+            for (const auto& value : params) bind_value(scope->statement, index++, value);
             bool first_row = true;
-            while ((rc = sqlite3_step(scope.statement)) == SQLITE_ROW) {
-                if (returning_rowid && first_row) rowid = sqlite3_column_int64(scope.statement, 0);
+            while ((rc = sqlite3_step(scope->statement)) == SQLITE_ROW) {
+                if (returning_rowid && first_row) rowid = sqlite3_column_int64(scope->statement, 0);
                 first_row = false;
             }
             if (rc == SQLITE_DONE) {
@@ -569,8 +588,25 @@ void database::execute(const std::string& sql, const std::vector<column_value_t>
     // Match sqlite3_exec's multi-statement behavior, but finalize and seal each
     // successful statement before the next can fail or roll back a later txn.
     // The outer scope keeps the complete batch owned and postpones delivery.
+    // Wait for any foreign exclusive writer BEFORE acquiring statement_scope
+    // (sqlite3_db_mutex) so nested execute_statement() never blocks on
+    // exclusive_cv_ while holding sqlite3_db_mutex.
     try {
-        statement_scope batch(*this);
+        std::optional<statement_scope> batch;
+        if (statement_scope::active_for(db_)) {
+            batch.emplace(*this);
+        } else {
+            for (;;) {
+                wait_for_foreign_exclusive_writer();
+                batch.emplace(*this);
+                const auto owner = exclusive_owner_.load(std::memory_order_acquire);
+                if (owner == std::thread::id{} || owner == std::this_thread::get_id() ||
+                    closed_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                batch.reset();
+            }
+        }
         const char* next = sql.c_str();
         while (*next) {
             const char* tail = nullptr;

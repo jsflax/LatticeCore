@@ -2330,4 +2330,41 @@ TEST(SyncV2Integration, ConcurrentInboundMessagesDuringTeardownNeverRacesOrDeadl
     EXPECT_EQ(exceptions_caught.load(), 0);
 }
 
+TEST(SyncV2Integration, MultiStatementExecuteDoesNotDeadlockWithExclusiveWriter) {
+    // Regression test for AB-BA deadlock in database::execute(multi-statement, empty params)
+    // vs. concurrent begin_exclusive_writer_transaction() + execute_statement() (e.g.
+    // sync_v2_list_scopes -> ensure_sync_v2_tables racing handle_bootstrap_end).
+    TempDir tmp("sync_v2_exec_exclusive_writer_race");
+    lattice::database db(tmp.file("race.sqlite"));
+    db.execute("CREATE TABLE IF NOT EXISTS kv (id INTEGER PRIMARY KEY, val TEXT);");
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> errors{0};
+
+    std::thread reader([&] {
+        try {
+            while (!stop.load(std::memory_order_acquire)) {
+                lattice::ensure_sync_v2_tables(db);
+            }
+        } catch (...) {
+            errors.fetch_add(1);
+        }
+    });
+
+    for (int i = 0; i < 200; ++i) {
+        db.begin_exclusive_writer_transaction();
+        try {
+            db.execute("INSERT OR REPLACE INTO kv (id, val) VALUES (?, ?)",
+                       {static_cast<int64_t>(i % 8), std::string("v") + std::to_string(i)});
+            db.end_exclusive_writer_transaction(true);
+        } catch (...) {
+            try { db.end_exclusive_writer_transaction(false); } catch (...) {}
+            throw;
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    EXPECT_EQ(errors.load(), 0);
+}
+
 }  // namespace

@@ -1,5 +1,23 @@
 # Changelog
 
+## [4.0.6] - 2026-12-07
+
+### Fixed
+
+- Fixed an AB-BA deadlock in `database::execute(sql)` (empty-params multi-statement
+  batch path) when racing a concurrent exclusive writer transaction (such as
+  `synchronizer_v2::handle_bootstrap_end()` applying a bootstrap snapshot while
+  another thread calls `sync_v2_list_scopes()` / `ensure_sync_v2_tables()`).
+  Previously, `database::execute()` acquired `statement_scope` (`sqlite3_db_mutex`)
+  before calling `execute_statement()` -> `wait_for_foreign_exclusive_writer()`,
+  inverting the lock order against `begin_exclusive_writer_transaction()` ->
+  `execute_statement()` -> `statement_scope`. Both `database::execute()` and
+  `database::execute_statement()` now enforce the single lock order
+  (`wait_for_foreign_exclusive_writer()` before `statement_scope`, retrying if a
+  foreign exclusive writer acquires ownership during the narrow handoff window)
+  and never block on `exclusive_cv_` while holding `sqlite3_db_mutex`. Regression
+  test `SyncV2Integration.MultiStatementExecuteDoesNotDeadlockWithExclusiveWriter`.
+
 ## [4.0.5] - 2026-12-05
 
 ### Fixed

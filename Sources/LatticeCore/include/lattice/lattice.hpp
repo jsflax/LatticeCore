@@ -181,6 +181,7 @@ public:
                         notifier_to_retire = std::move(nit->second);
                         shared_notifiers_.erase(nit);
                     }
+                    sync_v2_bridges_.erase(path);
                 }
             }
         }
@@ -271,6 +272,34 @@ public:
         return it->second;
     }
 
+    /// Per-path Sync v2 capture bridge. When `synchronizer_v2` attaches to one
+    /// `lattice_db` handle on a shared path, EVERY same-path handle (such as
+    /// off-main actor handles resolved via `LatticeThreadSafeReference.resolve()`)
+    /// adopts the bridge so local writes capture into `_lattice_sync_outbox_v2`
+    /// and nudge the active synchronizer rather than silently bypassing upload.
+    void set_sync_v2_bridge_for_path(const std::string& path,
+                                     std::shared_ptr<sync_v2_capture_bridge> bridge) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (bridge) {
+            sync_v2_bridges_[path] = std::move(bridge);
+        } else {
+            sync_v2_bridges_.erase(path);
+        }
+    }
+    void clear_sync_v2_bridge_for_path(const std::string& path,
+                                       const std::shared_ptr<sync_v2_capture_bridge>& bridge) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = sync_v2_bridges_.find(path);
+        if (it != sync_v2_bridges_.end() && it->second == bridge) {
+            sync_v2_bridges_.erase(it);
+        }
+    }
+    std::shared_ptr<sync_v2_capture_bridge> sync_v2_bridge_for_path(const std::string& path) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = sync_v2_bridges_.find(path);
+        return it != sync_v2_bridges_.end() ? it->second : nullptr;
+    }
+
 private:
     instance_registry() = default;
 
@@ -292,6 +321,8 @@ private:
     std::map<std::string, std::shared_ptr<std::recursive_timed_mutex>> write_gates_;
     /// Per-path WAL eviction thresholds (see the accessors above).
     std::map<std::string, int64_t> wal_eviction_thresholds_;
+    /// Per-path active Sync v2 capture bridges (see the accessors above).
+    std::map<std::string, std::shared_ptr<sync_v2_capture_bridge>> sync_v2_bridges_;
 };
 
 // ============================================================================
@@ -1003,6 +1034,7 @@ public:
         instance_registry::instance().register_instance(config_.path, this, guard_);
         rollback.registered = true;
         adopt_path_wal_eviction_threshold();
+        adopt_path_sync_v2_bridge();
         setup_cross_process_notifier();
         rollback.commit();
     }
@@ -1020,6 +1052,7 @@ public:
         instance_registry::instance().register_instance(config_.path, this, guard_);
         rollback.registered = true;
         adopt_path_wal_eviction_threshold();
+        adopt_path_sync_v2_bridge();
         setup_cross_process_notifier();
         rollback.commit();
     }
@@ -1132,6 +1165,7 @@ public:
         instance_registry::instance().register_instance(config_.path, this, guard_);
         rollback.registered = true;
         adopt_path_wal_eviction_threshold();
+        adopt_path_sync_v2_bridge();
         LOG_DEBUG("lattice_db", "setup_cross_process_notifier");
         setup_cross_process_notifier();
         if (config.required_existing_schema_version == 0) start_audit_maintenance();
@@ -3497,6 +3531,18 @@ private:
         }
     }
 
+    /// Adopt the registry's per-path Sync v2 capture bridge at open so handles
+    /// created after `enable_sync_v2()` (e.g. off-main Swift actor handles from
+    /// `LatticeThreadSafeReference.resolve()`) capture local mutations into the
+    /// shared SQLite `_lattice_sync_outbox_v2` and nudge the active synchronizer.
+    void adopt_path_sync_v2_bridge() {
+        if (!storage_shared_across_instances() || config_.read_only) return;
+        if (auto bridge = instance_registry::instance()
+                              .sync_v2_bridge_for_path(config_.path)) {
+            attach_sync_v2_bridge(std::move(bridge));
+        }
+    }
+
     static std::unordered_map<const lattice_db*, int>& tls_store_gate_depths() {
         thread_local std::unordered_map<const lattice_db*, int> depths;
         return depths;
@@ -4000,6 +4046,7 @@ public:
         strict_admission_complete_ = true;
         if (!config_.read_only) setup_change_hook();
         instance_registry::instance().register_instance(config_.path, this, guard_);
+        adopt_path_sync_v2_bridge();
         setup_cross_process_notifier();
     }
 

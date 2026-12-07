@@ -1776,12 +1776,29 @@ synchronizer_v2::synchronizer_v2(lattice_db& owner,
     capture_bridge_->clock = clock_;
     capture_bridge_->sync = this;
     owner_db_->attach_sync_v2_bridge(capture_bridge_);
+    if (owner_db_->storage_shared_across_instances()) {
+        const std::string& path = owner_db_->config().path;
+        instance_registry::instance().set_sync_v2_bridge_for_path(path, capture_bridge_);
+        instance_registry::instance().for_each_alive(path, [&](lattice_db* inst) {
+            if (inst != owner_db_ && !inst->config().read_only) {
+                inst->attach_sync_v2_bridge(capture_bridge_);
+            }
+        });
+    }
 }
 
 synchronizer_v2::~synchronizer_v2() {
     if (capture_bridge_) {
         if (owner_db_) {
-            owner_db_->detach_sync_v2_bridge(capture_bridge_);
+            if (owner_db_->storage_shared_across_instances()) {
+                const std::string& path = owner_db_->config().path;
+                instance_registry::instance().clear_sync_v2_bridge_for_path(path, capture_bridge_);
+                instance_registry::instance().for_each_alive(path, [&](lattice_db* inst) {
+                    inst->detach_sync_v2_bridge(capture_bridge_);
+                });
+            } else {
+                owner_db_->detach_sync_v2_bridge(capture_bridge_);
+            }
         }
         capture_bridge_->detach_owner();
     }

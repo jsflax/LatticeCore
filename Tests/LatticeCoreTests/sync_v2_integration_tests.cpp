@@ -2367,4 +2367,130 @@ TEST(SyncV2Integration, MultiStatementExecuteDoesNotDeadlockWithExclusiveWriter)
     EXPECT_EQ(errors.load(), 0);
 }
 
+TEST(SyncV2Integration, SiblingSamePathHandlesCaptureAndUploadMutations) {
+    // Regression test for multi-handle Sync v2 write capture (e.g. Swift
+    // `LatticeThreadSafeReference.resolve()` opening a second `lattice_db`
+    // on an off-main actor while the main handle owns `synchronizer_v2`).
+    // Both pre-opened and post-opened same-path handles MUST adopt the active
+    // `sync_v2_capture_bridge`, enqueue into `_lattice_sync_outbox_v2`, and
+    // nudge `synchronizer_v2` to upload immediately; disabling Sync v2 must
+    // detach every sibling handle cleanly.
+    TempDir tmp("sync_v2_sibling_handles");
+    const std::string db_path = tmp.file("shared_room.sqlite");
+
+    auto factory = std::make_shared<ScopedMockNetworkFactory>();
+    factory->install(factory);
+
+    lattice::SwiftSchema msg_props;
+    {
+        lattice::property_descriptor body_p;
+        body_p.name = "body";
+        body_p.column_name = "body";
+        body_p.type = lattice::column_type::text;
+        body_p.kind = lattice::property_kind::primitive;
+        msg_props["body"] = body_p;
+
+        lattice::property_descriptor status_p;
+        status_p.name = "status";
+        status_p.column_name = "status";
+        status_p.type = lattice::column_type::text;
+        status_p.kind = lattice::property_kind::primitive;
+        msg_props["status"] = status_p;
+    }
+    lattice::SchemaVector schemas;
+    schemas.push_back({"SiblingMsg", msg_props, {}});
+
+    lattice::swift_configuration cfg;
+    cfg.path = db_path;
+
+    // 1. Open owner handle + a pre-existing sibling handle BEFORE enable_sync_v2().
+    auto* owner = lattice::swift_lattice_ref::create(cfg, schemas);
+    ASSERT_NE(owner, nullptr);
+    auto* pre_sibling = lattice::swift_lattice_ref::create(cfg, schemas);
+    ASSERT_NE(pre_sibling, nullptr);
+
+    lattice::swift_sync_v2_config v2_cfg;
+    v2_cfg.wss_endpoint = "wss://sync.example.test/v2";
+    v2_cfg.client_id = "sibling-capture-client";
+    ASSERT_TRUE(owner->enable_sync_v2(v2_cfg));
+    ASSERT_NE(factory->last_transport, nullptr);
+    auto* transport = factory->last_transport;
+
+    auto local_schema = owner->get()->build_sync_v2_schema_map();
+    auto server_schema = local_schema;
+    auto hello_ack = make_offset_hello_ack(local_schema, lattice::pack_hlc(1735689600000ULL, 1), 100, 50);
+    server_schema.apply_server_map(std::get<lattice::wire_v2::msg_hello_ack>(hello_ack.message).tables);
+    transport->deliver_from_server(hello_ack);
+    ASSERT_TRUE(owner->is_sync_v2_connected());
+
+    // 2. Open a post-enable sibling handle AFTER enable_sync_v2() (TurnRunner pattern).
+    auto* post_sibling = lattice::swift_lattice_ref::create(cfg, schemas);
+    ASSERT_NE(post_sibling, nullptr);
+    EXPECT_TRUE(pre_sibling->get()->is_sync_v2_capture_enabled());
+    EXPECT_TRUE(post_sibling->get()->is_sync_v2_capture_enabled());
+
+    auto make_msg = [&](const std::string& body, const std::string& status) {
+        lattice::swift_dynamic_object sdo;
+        sdo.table_name = "SiblingMsg";
+        sdo.properties = msg_props;
+        sdo.values["body"] = body;
+        sdo.values["status"] = status;
+        return lattice::dynamic_object_ref::wrap(std::make_shared<lattice::dynamic_object>(sdo));
+    };
+
+    // 3. Insert from pre-opened sibling handle -> must upload immediately!
+    size_t sent_cursor = transport->sent_frames.size();
+    auto* pre_msg = make_msg("hello-from-pre-sibling", "streaming");
+    lattice::cxx_error err;
+    pre_sibling->add_in_scope(*pre_msg, "room:test-1", err);
+    ASSERT_TRUE(err.msg.empty()) << err.msg;
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_EQ(uploads.size(), 1u);
+        EXPECT_EQ(uploads[0].scope_key, "room:test-1");
+        const auto local_instrs = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(local_instrs.size(), 1u);
+        EXPECT_EQ(local_instrs[0].opcode(), lattice::wire_v2::instr_opcode::insert_object);
+    }
+
+    // 4. Insert + update from post-opened sibling handle on a background thread -> must upload!
+    sent_cursor = transport->sent_frames.size();
+    std::string worker_err;
+    std::thread worker([&] {
+        auto* post_msg = make_msg("hello-from-turn-runner", "streaming");
+        lattice::cxx_error werr;
+        post_sibling->add_in_scope(*post_msg, "room:test-1", werr);
+        if (!werr.msg.empty()) {
+            worker_err = werr.msg;
+        } else {
+            post_msg->set_string("status", "done");
+        }
+        delete post_msg;
+    });
+    worker.join();
+    ASSERT_TRUE(worker_err.empty()) << worker_err;
+    {
+        const auto uploads = collect_upload_txs(*transport, sent_cursor);
+        ASSERT_GE(uploads.size(), 2u);
+        EXPECT_EQ(uploads[0].scope_key, "room:test-1");
+        const auto i0 = server_schema.remap_to_local(uploads[0].instructions);
+        ASSERT_EQ(i0.size(), 1u);
+        EXPECT_EQ(i0[0].opcode(), lattice::wire_v2::instr_opcode::insert_object);
+
+        const auto i1 = server_schema.remap_to_local(uploads[1].instructions);
+        ASSERT_EQ(i1.size(), 1u);
+        EXPECT_EQ(i1[0].opcode(), lattice::wire_v2::instr_opcode::update_columns);
+    }
+
+    // 5. Disable Sync v2 on owner -> both sibling handles detach cleanly.
+    owner->disable_sync_v2();
+    EXPECT_FALSE(pre_sibling->get()->is_sync_v2_capture_enabled());
+    EXPECT_FALSE(post_sibling->get()->is_sync_v2_capture_enabled());
+
+    delete pre_msg;
+    delete post_sibling;
+    delete pre_sibling;
+    delete owner;
+}
+
 }  // namespace

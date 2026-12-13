@@ -947,23 +947,23 @@ bool sync_v2_applier::apply_instruction(database& db,
                                         bool ids_are_server_ids) {
     using namespace wire_v2;
 
-    auto resolve_table = [&](uint64_t tid) -> const sync_v2_table_schema& {
+    auto resolve_table = [&](uint64_t tid) -> const sync_v2_table_schema* {
         const auto* t = ids_are_server_ids ? schema.table_by_server_id(tid)
                                            : schema.table_by_local_id(tid);
-        if (!t) {
+        if (!t && !ids_are_server_ids) {
             throw wire_error("unknown table_id in sync_v2_applier: " + std::to_string(tid));
         }
-        return *t;
+        return t;
     };
 
-    auto resolve_col = [&](uint64_t tid, uint64_t cid) -> std::string {
+    auto resolve_col = [&](uint64_t tid, uint64_t cid) -> std::optional<std::string> {
         auto name = ids_are_server_ids ? schema.col_name_by_server_id(tid, cid)
                                        : schema.col_name_by_local_id(tid, cid);
-        if (!name.has_value()) {
+        if (!name.has_value() && !ids_are_server_ids) {
             throw wire_error("unknown col_id in sync_v2_applier: table=" +
                              std::to_string(tid) + " col=" + std::to_string(cid));
         }
-        return *name;
+        return name;
     };
 
     auto apply_full_row = [&](const std::string& table_name,
@@ -1000,7 +1000,9 @@ bool sync_v2_applier::apply_instruction(database& db,
             meta.col_hlcs.clear();
             bool saw_scope_col = false;
             for (const auto& c : columns) {
-                const std::string col_name = resolve_col(tid, c.col_id);
+                const auto col_name_opt = resolve_col(tid, c.col_id);
+                if (!col_name_opt.has_value()) continue;
+                const std::string& col_name = *col_name_opt;
                 const hlc_stamp effective = c.stamp().is_zero() ? incoming_create : c.stamp();
                 if (col_name == "scopeKey") {
                     if (scope_slot != std::string::npos) {
@@ -1058,7 +1060,9 @@ bool sync_v2_applier::apply_instruction(database& db,
         }
 
         for (const auto& c : columns) {
-            const std::string col_name = resolve_col(tid, c.col_id);
+            const auto col_name_opt = resolve_col(tid, c.col_id);
+            if (!col_name_opt.has_value()) continue;
+            const std::string& col_name = *col_name_opt;
             const hlc_stamp incoming = c.stamp().is_zero() ? incoming_create : c.stamp();
             if (col_name == "scopeKey") {
                 if (!table_cols.count("scopeKey")) continue;
@@ -1102,15 +1106,17 @@ bool sync_v2_applier::apply_instruction(database& db,
     switch (instr.opcode()) {
         case instr_opcode::insert_object: {
             const auto& v = std::get<instr_insert_object>(instr.payload);
-            const auto& table = resolve_table(v.table_id);
-            return apply_full_row(table.name, v.table_id, v.global_id,
+            const auto* table = resolve_table(v.table_id);
+            if (!table) return false;
+            return apply_full_row(table->name, v.table_id, v.global_id,
                                   hlc_stamp{v.insert_hlc, v.actor_hash}, v.columns, false);
         }
 
         case instr_opcode::update_columns: {
             const auto& v = std::get<instr_update_columns>(instr.payload);
-            const auto& table = resolve_table(v.table_id);
-            row_hlc_meta meta = load_row_hlc_meta(db, table.name, v.global_id);
+            const auto* table = resolve_table(v.table_id);
+            if (!table) return false;
+            row_hlc_meta meta = load_row_hlc_meta(db, table->name, v.global_id);
 
             // Delete-Wins: partial UpdateColumns MUST NOT resurrect a tombstoned row!
             if (meta.is_deleted()) {
@@ -1118,18 +1124,20 @@ bool sync_v2_applier::apply_instruction(database& db,
             }
 
             const std::string gid_str = v.global_id.to_string();
-            if (!row_exists_by_global_id(db, table.name, gid_str)) {
+            if (!row_exists_by_global_id(db, table->name, gid_str)) {
                 return false;
             }
 
-            const auto table_cols = db.get_table_info(table.name);
+            const auto table_cols = db.get_table_info(table->name);
             std::vector<std::string> set_cols;
             std::vector<column_value_t> set_params;
             size_t scope_set_slot = std::string::npos;
             bool changed = false;
 
             for (const auto& c : v.columns) {
-                const std::string col_name = resolve_col(v.table_id, c.col_id);
+                const auto col_name_opt = resolve_col(v.table_id, c.col_id);
+                if (!col_name_opt.has_value()) continue;
+                const std::string& col_name = *col_name_opt;
                 const hlc_stamp incoming = c.stamp();
                 if (col_name == "scopeKey") {
                     if (!table_cols.count("scopeKey")) continue;
@@ -1157,7 +1165,7 @@ bool sync_v2_applier::apply_instruction(database& db,
 
             if (!set_cols.empty()) {
                 std::ostringstream sql;
-                sql << "UPDATE " << quote_ident(table.name) << " SET ";
+                sql << "UPDATE " << quote_ident(table->name) << " SET ";
                 for (size_t i = 0; i < set_cols.size(); ++i) {
                     if (i > 0) sql << ", ";
                     sql << quote_ident(set_cols[i]) << " = ?";
@@ -1165,15 +1173,16 @@ bool sync_v2_applier::apply_instruction(database& db,
                 sql << " WHERE globalId = ?";
                 set_params.push_back(gid_str);
                 db.execute(sql.str(), set_params);
-                save_row_hlc_meta(db, table.name, v.global_id, meta);
+                save_row_hlc_meta(db, table->name, v.global_id, meta);
             }
             return changed;
         }
 
         case instr_opcode::erase_object: {
             const auto& v = std::get<instr_erase_object>(instr.payload);
-            const auto& table = resolve_table(v.table_id);
-            row_hlc_meta meta = load_row_hlc_meta(db, table.name, v.global_id);
+            const auto* table = resolve_table(v.table_id);
+            if (!table) return false;
+            row_hlc_meta meta = load_row_hlc_meta(db, table->name, v.global_id);
             const hlc_stamp incoming_del{v.deleted_hlc, v.actor_hash};
 
             bool meta_updated = false;
@@ -1183,16 +1192,16 @@ bool sync_v2_applier::apply_instruction(database& db,
             }
 
             if (meta.is_deleted()) {
-                db.execute("DELETE FROM " + quote_ident(table.name) + " WHERE globalId = ?",
+                db.execute("DELETE FROM " + quote_ident(table->name) + " WHERE globalId = ?",
                            {v.global_id.to_string()});
                 const bool removed = db.changes() > 0;
                 meta.col_hlcs.clear();
-                save_row_hlc_meta(db, table.name, v.global_id, meta);
+                save_row_hlc_meta(db, table->name, v.global_id, meta);
                 return removed || meta_updated;
             }
 
             if (meta_updated) {
-                save_row_hlc_meta(db, table.name, v.global_id, meta);
+                save_row_hlc_meta(db, table->name, v.global_id, meta);
             }
             return false;
         }
@@ -1200,8 +1209,9 @@ bool sync_v2_applier::apply_instruction(database& db,
         case instr_opcode::set_link: {
             // To-one LWW per (link_table, lhs) — prevents multi-parent tree corruption.
             const auto& v = std::get<instr_set_link>(instr.payload);
-            const auto& table = resolve_table(v.link_table_id);
-            row_hlc_meta meta = load_row_hlc_meta(db, table.name, v.lhs);
+            const auto* table = resolve_table(v.link_table_id);
+            if (!table) return false;
+            row_hlc_meta meta = load_row_hlc_meta(db, table->name, v.lhs);
             const hlc_stamp incoming{v.hlc, v.actor_hash};
 
             if (incoming <= meta.created) {
@@ -1209,23 +1219,30 @@ bool sync_v2_applier::apply_instruction(database& db,
             }
 
             const std::string lhs_str = v.lhs.to_string();
-            db.execute("DELETE FROM " + quote_ident(table.name) + " WHERE lhs = ?", {lhs_str});
+            const auto table_cols = db.get_table_info(table->name);
+            const sync_v2_table_schema* rhs_type_table = nullptr;
+            if (v.rhs.has_value() && v.rhs_type_id != 0 && table_cols.count("rhs_type")) {
+                rhs_type_table = resolve_table(v.rhs_type_id);
+                if (!rhs_type_table) {
+                    return false;
+                }
+            }
+            db.execute("DELETE FROM " + quote_ident(table->name) + " WHERE lhs = ?", {lhs_str});
 
             if (v.rhs.has_value()) {
-                const auto table_cols = db.get_table_info(table.name);
                 std::vector<std::string> cols = {"lhs", "rhs"};
                 std::vector<column_value_t> params = {lhs_str, v.rhs->to_string()};
                 if (table_cols.count("scopeKey")) {
                     cols.push_back("scopeKey");
                     params.push_back(scope_key);
                 }
-                if (v.rhs_type_id != 0 && table_cols.count("rhs_type")) {
+                if (rhs_type_table) {
                     cols.push_back("rhs_type");
-                    params.push_back(resolve_table(v.rhs_type_id).name);
+                    params.push_back(rhs_type_table->name);
                 }
 
                 std::ostringstream sql;
-                sql << "INSERT INTO " << quote_ident(table.name) << " (";
+                sql << "INSERT INTO " << quote_ident(table->name) << " (";
                 for (size_t i = 0; i < cols.size(); ++i) {
                     if (i > 0) sql << ", ";
                     sql << quote_ident(cols[i]);
@@ -1240,14 +1257,15 @@ bool sync_v2_applier::apply_instruction(database& db,
             }
 
             meta.created = incoming;
-            save_row_hlc_meta(db, table.name, v.lhs, meta);
+            save_row_hlc_meta(db, table->name, v.lhs, meta);
             return true;
         }
 
         case instr_opcode::link_list_insert: {
             const auto& v = std::get<instr_link_list_insert>(instr.payload);
-            const auto& table = resolve_table(v.link_table_id);
-            row_hlc_meta meta = load_row_hlc_meta(db, table.name, v.link_id);
+            const auto* table = resolve_table(v.link_table_id);
+            if (!table) return false;
+            row_hlc_meta meta = load_row_hlc_meta(db, table->name, v.link_id);
             const hlc_stamp incoming{v.hlc, v.actor_hash};
 
             if (!meta.deleted.is_zero() && incoming <= meta.deleted) {
@@ -1255,11 +1273,18 @@ bool sync_v2_applier::apply_instruction(database& db,
             }
 
             const std::string link_gid = v.link_id.to_string();
-            const auto table_cols = db.get_table_info(table.name);
-            const bool exists = row_exists_by_global_id(db, table.name, link_gid);
+            const auto table_cols = db.get_table_info(table->name);
+            const bool exists = row_exists_by_global_id(db, table->name, link_gid);
             const bool was_live = !meta.is_deleted() && exists;
 
             if (!was_live) {
+                const sync_v2_table_schema* rhs_type_table = nullptr;
+                if (v.rhs_type_id != 0 && table_cols.count("rhs_type")) {
+                    rhs_type_table = resolve_table(v.rhs_type_id);
+                    if (!rhs_type_table) {
+                        return false;
+                    }
+                }
                 std::vector<std::string> cols = {"globalId", "lhs", "rhs"};
                 std::vector<column_value_t> params = {link_gid, v.lhs.to_string(), v.rhs.to_string()};
                 if (table_cols.count("ord")) {
@@ -1270,13 +1295,13 @@ bool sync_v2_applier::apply_instruction(database& db,
                     cols.push_back("scopeKey");
                     params.push_back(scope_key);
                 }
-                if (v.rhs_type_id != 0 && table_cols.count("rhs_type")) {
+                if (rhs_type_table) {
                     cols.push_back("rhs_type");
-                    params.push_back(resolve_table(v.rhs_type_id).name);
+                    params.push_back(rhs_type_table->name);
                 }
 
                 std::ostringstream sql;
-                sql << "INSERT OR REPLACE INTO " << quote_ident(table.name) << " (";
+                sql << "INSERT OR REPLACE INTO " << quote_ident(table->name) << " (";
                 for (size_t i = 0; i < cols.size(); ++i) {
                     if (i > 0) sql << ", ";
                     sql << quote_ident(cols[i]);
@@ -1293,7 +1318,7 @@ bool sync_v2_applier::apply_instruction(database& db,
                 if (incoming > meta.column_stamp("ord")) {
                     meta.col_hlcs["ord"] = incoming;
                 }
-                save_row_hlc_meta(db, table.name, v.link_id, meta);
+                save_row_hlc_meta(db, table->name, v.link_id, meta);
                 return true;
             }
 
@@ -1302,19 +1327,20 @@ bool sync_v2_applier::apply_instruction(database& db,
                 meta.created = incoming;
             }
             if (incoming > meta.column_stamp("ord") && table_cols.count("ord")) {
-                db.execute("UPDATE " + quote_ident(table.name) + " SET ord = ? WHERE globalId = ?",
+                db.execute("UPDATE " + quote_ident(table->name) + " SET ord = ? WHERE globalId = ?",
                            {v.ord, link_gid});
                 meta.col_hlcs["ord"] = incoming;
                 changed = true;
             }
-            save_row_hlc_meta(db, table.name, v.link_id, meta);
+            save_row_hlc_meta(db, table->name, v.link_id, meta);
             return changed;
         }
 
         case instr_opcode::link_list_move: {
             const auto& v = std::get<instr_link_list_move>(instr.payload);
-            const auto& table = resolve_table(v.link_table_id);
-            row_hlc_meta meta = load_row_hlc_meta(db, table.name, v.link_id);
+            const auto* table = resolve_table(v.link_table_id);
+            if (!table) return false;
+            row_hlc_meta meta = load_row_hlc_meta(db, table->name, v.link_id);
             if (meta.is_deleted()) return false;
 
             const hlc_stamp incoming{v.hlc, v.actor_hash};
@@ -1323,21 +1349,22 @@ bool sync_v2_applier::apply_instruction(database& db,
             }
 
             const std::string link_gid = v.link_id.to_string();
-            if (!row_exists_by_global_id(db, table.name, link_gid)) {
+            if (!row_exists_by_global_id(db, table->name, link_gid)) {
                 return false;
             }
 
-            db.execute("UPDATE " + quote_ident(table.name) + " SET ord = ? WHERE globalId = ?",
+            db.execute("UPDATE " + quote_ident(table->name) + " SET ord = ? WHERE globalId = ?",
                        {v.new_ord, link_gid});
             meta.col_hlcs["ord"] = incoming;
-            save_row_hlc_meta(db, table.name, v.link_id, meta);
+            save_row_hlc_meta(db, table->name, v.link_id, meta);
             return true;
         }
 
         case instr_opcode::link_list_erase: {
             const auto& v = std::get<instr_link_list_erase>(instr.payload);
-            const auto& table = resolve_table(v.link_table_id);
-            row_hlc_meta meta = load_row_hlc_meta(db, table.name, v.link_id);
+            const auto* table = resolve_table(v.link_table_id);
+            if (!table) return false;
+            row_hlc_meta meta = load_row_hlc_meta(db, table->name, v.link_id);
             const hlc_stamp incoming_del{v.deleted_hlc, v.actor_hash};
 
             bool meta_updated = false;
@@ -1346,23 +1373,24 @@ bool sync_v2_applier::apply_instruction(database& db,
                 meta_updated = true;
             }
             if (meta.is_deleted()) {
-                db.execute("DELETE FROM " + quote_ident(table.name) + " WHERE globalId = ?",
+                db.execute("DELETE FROM " + quote_ident(table->name) + " WHERE globalId = ?",
                            {v.link_id.to_string()});
                 const bool removed = db.changes() > 0;
                 meta.col_hlcs.clear();
-                save_row_hlc_meta(db, table.name, v.link_id, meta);
+                save_row_hlc_meta(db, table->name, v.link_id, meta);
                 return removed || meta_updated;
             }
             if (meta_updated) {
-                save_row_hlc_meta(db, table.name, v.link_id, meta);
+                save_row_hlc_meta(db, table->name, v.link_id, meta);
             }
             return false;
         }
 
         case instr_opcode::union_upsert: {
             const auto& v = std::get<instr_union_upsert>(instr.payload);
-            const auto& table = resolve_table(v.union_table_id);
-            row_hlc_meta meta = load_row_hlc_meta(db, table.name, v.global_id);
+            const auto* table = resolve_table(v.union_table_id);
+            if (!table) return false;
+            row_hlc_meta meta = load_row_hlc_meta(db, table->name, v.global_id);
             const hlc_stamp incoming{v.hlc, v.actor_hash};
 
             if (incoming <= meta.created || incoming <= meta.deleted) {
@@ -1370,8 +1398,8 @@ bool sync_v2_applier::apply_instruction(database& db,
             }
 
             const std::string gid_str = v.global_id.to_string();
-            const auto table_cols = db.get_table_info(table.name);
-            db.execute("DELETE FROM " + quote_ident(table.name) + " WHERE globalId = ?", {gid_str});
+            const auto table_cols = db.get_table_info(table->name);
+            db.execute("DELETE FROM " + quote_ident(table->name) + " WHERE globalId = ?", {gid_str});
 
             std::vector<std::string> cols = {"globalId"};
             std::vector<column_value_t> params = {gid_str};
@@ -1392,7 +1420,9 @@ bool sync_v2_applier::apply_instruction(database& db,
             meta.created = incoming;
             meta.col_hlcs.clear();
             for (const auto& f : v.fields) {
-                const std::string col_name = resolve_col(v.union_table_id, f.col_id);
+                const auto col_name_opt = resolve_col(v.union_table_id, f.col_id);
+                if (!col_name_opt.has_value()) continue;
+                const std::string& col_name = *col_name_opt;
                 if (col_name == "scopeKey") {
                     if (scope_slot != std::string::npos) {
                         if (const auto* s = std::get_if<std::string>(&f.value.storage); s && !s->empty()) {
@@ -1407,7 +1437,7 @@ bool sync_v2_applier::apply_instruction(database& db,
             }
 
             std::ostringstream sql;
-            sql << "INSERT INTO " << quote_ident(table.name) << " (";
+            sql << "INSERT INTO " << quote_ident(table->name) << " (";
             for (size_t i = 0; i < cols.size(); ++i) {
                 if (i > 0) sql << ", ";
                 sql << quote_ident(cols[i]);
@@ -1419,14 +1449,15 @@ bool sync_v2_applier::apply_instruction(database& db,
             }
             sql << ")";
             db.execute(sql.str(), params);
-            save_row_hlc_meta(db, table.name, v.global_id, meta);
+            save_row_hlc_meta(db, table->name, v.global_id, meta);
             return true;
         }
 
         case instr_opcode::geo_list_replace: {
             const auto& v = std::get<instr_geo_list_replace>(instr.payload);
-            const auto& table = resolve_table(v.geo_table_id);
-            row_hlc_meta meta = load_row_hlc_meta(db, table.name, v.owner_global_id);
+            const auto* table = resolve_table(v.geo_table_id);
+            if (!table) return false;
+            row_hlc_meta meta = load_row_hlc_meta(db, table->name, v.owner_global_id);
             const hlc_stamp incoming{v.hlc, v.actor_hash};
 
             if (incoming <= meta.created) {
@@ -1434,34 +1465,37 @@ bool sync_v2_applier::apply_instruction(database& db,
             }
 
             const std::string owner_str = v.owner_global_id.to_string();
-            const auto table_cols = db.get_table_info(table.name);
-            db.execute("DELETE FROM " + quote_ident(table.name) + " WHERE parent_id = ?", {owner_str});
+            const auto table_cols = db.get_table_info(table->name);
+            db.execute("DELETE FROM " + quote_ident(table->name) + " WHERE parent_id = ?", {owner_str});
 
             const bool has_scope = table_cols.count("scopeKey") > 0;
             for (const auto& box : v.boxes) {
                 if (has_scope) {
                     db.execute(
-                        "INSERT INTO " + quote_ident(table.name) +
+                        "INSERT INTO " + quote_ident(table->name) +
                         " (parent_id, minLat, maxLat, minLon, maxLon, scopeKey) VALUES (?, ?, ?, ?, ?, ?)",
                         {owner_str, box.min_lat, box.max_lat, box.min_lon, box.max_lon, scope_key});
                 } else {
                     db.execute(
-                        "INSERT INTO " + quote_ident(table.name) +
+                        "INSERT INTO " + quote_ident(table->name) +
                         " (parent_id, minLat, maxLat, minLon, maxLon) VALUES (?, ?, ?, ?, ?)",
                         {owner_str, box.min_lat, box.max_lat, box.min_lon, box.max_lon});
                 }
             }
 
             meta.created = incoming;
-            save_row_hlc_meta(db, table.name, v.owner_global_id, meta);
+            save_row_hlc_meta(db, table->name, v.owner_global_id, meta);
             return true;
         }
 
         case instr_opcode::scope_enter: {
             const auto& v = std::get<instr_scope_enter>(instr.payload);
-            const auto& table = resolve_table(v.table_id);
-            bool changed = apply_full_row(table.name, v.table_id, v.global_id,
-                                          hlc_stamp{v.enter_hlc, v.actor_hash}, v.columns, true);
+            const auto* table = resolve_table(v.table_id);
+            bool changed = false;
+            if (table) {
+                changed = apply_full_row(table->name, v.table_id, v.global_id,
+                                         hlc_stamp{v.enter_hlc, v.actor_hash}, v.columns, true);
+            }
             for (const auto& sub : v.sub_instructions) {
                 changed |= apply_instruction(db, schema, scope_key, sub, ids_are_server_ids);
             }
@@ -1472,21 +1506,22 @@ bool sync_v2_applier::apply_instruction(database& db,
             // Local eviction ONLY: removes row from this scope without setting _deleted_hlc
             // and without emitting an upstream EraseObject.
             const auto& v = std::get<instr_scope_exit>(instr.payload);
-            const auto& table = resolve_table(v.table_id);
-            row_hlc_meta meta = load_row_hlc_meta(db, table.name, v.global_id);
+            const auto* table = resolve_table(v.table_id);
+            if (!table) return false;
+            row_hlc_meta meta = load_row_hlc_meta(db, table->name, v.global_id);
             const hlc_stamp exit_stamp{v.exit_hlc, v.actor_hash};
             if (exit_stamp < meta.created) {
                 return false;  // Newer ScopeEnter/Insert beat this ScopeExit
             }
 
             const std::string gid_str = v.global_id.to_string();
-            const auto table_cols = db.get_table_info(table.name);
+            const auto table_cols = db.get_table_info(table->name);
             if (table_cols.count("scopeKey")) {
-                db.execute("DELETE FROM " + quote_ident(table.name) +
+                db.execute("DELETE FROM " + quote_ident(table->name) +
                            " WHERE globalId = ? AND scopeKey = ?",
                            {gid_str, scope_key});
             } else {
-                db.execute("DELETE FROM " + quote_ident(table.name) + " WHERE globalId = ?",
+                db.execute("DELETE FROM " + quote_ident(table->name) + " WHERE globalId = ?",
                            {gid_str});
             }
             const bool removed = db.changes() > 0;
@@ -1494,7 +1529,7 @@ bool sync_v2_applier::apply_instruction(database& db,
             // if the row already moved to another subscribed scope (ScopeEnter arrived
             // first), leaving meta intact preserves HLC state for the live moved row.
             if (removed) {
-                delete_row_hlc_meta(db, table.name, v.global_id);
+                delete_row_hlc_meta(db, table->name, v.global_id);
             }
             return removed;
         }

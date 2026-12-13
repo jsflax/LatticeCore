@@ -1,5 +1,26 @@
 # Changelog
 
+## [4.0.8] - 2026-12-12
+
+### Fixed
+
+- Fixed a Sync v2 batch-rollback crash in `sync_v2_applier::apply_instruction()`
+  when applying server-ID instructions (`ids_are_server_ids == true`) against a
+  partial local schema (such as a web observer registering only `ToolEvent` while
+  the server streams full room models, link tables like
+  `_ChatMessage_ToolEvent_tools` / `_AgentAction_Agent_agent`, `@Union` tables
+  like `_RoutingSignal`, geo-list tables, or forward-compatible extra columns).
+  Previously, `resolve_table()` and `resolve_col()` threw
+  `wire_error("unknown table_id in sync_v2_applier")` /
+  `wire_error("unknown col_id in sync_v2_applier")`, rolling back the entire
+  SQLite transaction on `BOOTSTRAP_END` and `STREAM_TX`. When
+  `ids_are_server_ids == true`, unknown server `table_id`s (including unknown
+  `rhs_type_id` on virtual link tables) now return `false` cleanly and unknown
+  server `col_id`s are skipped (`continue`), while `scope_enter` still traverses
+  `sub_instructions` and `ids_are_server_ids == false` preserves strict
+  `wire_error` enforcement for local IDs. Regression test
+  `SyncV2Integration.PartialSchemaSkipsUnknownServerTablesLinksUnionsAndColumns`.
+
 ## [4.0.6] - 2026-12-07
 
 ### Fixed

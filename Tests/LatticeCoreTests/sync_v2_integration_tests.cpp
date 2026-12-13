@@ -2493,4 +2493,409 @@ TEST(SyncV2Integration, SiblingSamePathHandlesCaptureAndUploadMutations) {
     delete owner;
 }
 
+TEST(SyncV2Integration, PartialSchemaSkipsUnknownServerTablesLinksUnionsAndColumns) {
+    // Regression test for partial web observer schemas (e.g. @jsflax/lattice
+    // observing only ToolEvent in a room scope while the server streams full
+    // room models, link tables like _ChatMessage_ToolEvent_tools and
+    // _AgentAction_Agent_agent, @Union tables like _RoutingSignal, geo lists,
+    // and forward-compatible extra columns). Unknown server table_ids and
+    // col_ids MUST be skipped gracefully when ids_are_server_ids == true so a
+    // batch never rolls back, while ids_are_server_ids == false keeps throwing.
+    TempDir tmp("sync_v2_partial_schema");
+    const std::string db_path = tmp.file("partial_observer.sqlite");
+
+    lattice::SwiftSchema tool_event_props;
+    {
+        lattice::property_descriptor name_p;
+        name_p.name = "name";
+        name_p.column_name = "name";
+        name_p.type = lattice::column_type::text;
+        name_p.kind = lattice::property_kind::primitive;
+        tool_event_props["name"] = name_p;
+
+        lattice::property_descriptor status_p;
+        status_p.name = "status";
+        status_p.column_name = "status";
+        status_p.type = lattice::column_type::text;
+        status_p.kind = lattice::property_kind::primitive;
+        tool_event_props["status"] = status_p;
+    }
+    lattice::SchemaVector schemas;
+    schemas.push_back({"ToolEvent", tool_event_props, {}});
+
+    lattice::swift_configuration cfg;
+    cfg.path = db_path;
+    cfg.local_history = lattice::local_history_config::none();
+
+    auto* owner = lattice::swift_lattice_ref::create(cfg, schemas);
+    ASSERT_NE(owner, nullptr);
+
+    // Also create a registered virtual link table to test unknown server rhs_type_id.
+    owner->get()->db().execute(
+        "CREATE TABLE IF NOT EXISTS \"_ToolEvent_vlink\" ("
+        "globalId TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))), "
+        "lhs TEXT NOT NULL, "
+        "rhs TEXT NOT NULL, "
+        "rhs_type TEXT NOT NULL, "
+        "ord TEXT DEFAULT '', "
+        "scopeKey TEXT NOT NULL DEFAULT '', "
+        "PRIMARY KEY(lhs, rhs_type, rhs))");
+
+    auto local_schema = owner->get()->build_sync_v2_schema_map();
+    {
+        lattice::sync_v2_table_schema vlink;
+        vlink.name = "_ToolEvent_vlink";
+        vlink.kind = lattice::wire_v2::table_kind::link_list;
+        vlink.lhs_table = "ToolEvent";
+        vlink.is_virtual = true;
+        local_schema.register_table(std::move(vlink));
+    }
+
+    auto transport_owner = std::make_unique<MockSyncV2Transport>();
+    auto* transport = transport_owner.get();
+
+    lattice::sync_v2_config sync_cfg;
+    sync_cfg.websocket_url = "wss://sync.example.test/embed/sync/v2";
+    sync_cfg.client_id = "partial-web-observer";
+    sync_cfg.initial_scopes = {"room:copilot-42"};
+
+    lattice::synchronizer_v2 sync(*owner->get(), local_schema, sync_cfg, std::move(transport_owner));
+
+    std::vector<std::string> errors;
+    sync.set_on_error([&](const std::string& err) { errors.push_back(err); });
+
+    bool bootstrap_done = false;
+    uint64_t bootstrap_wm = 0;
+    size_t bootstrap_applied = 0;
+    sync.set_on_bootstrap_complete([&](const std::string& sk, uint64_t wm, size_t cnt) {
+        if (sk == "room:copilot-42") {
+            bootstrap_done = true;
+            bootstrap_wm = wm;
+            bootstrap_applied = cnt;
+        }
+    });
+
+    std::vector<std::pair<uint64_t, size_t>> stream_events;
+    sync.set_on_stream_tx([&](const std::string& sk, uint64_t seq, size_t cnt) {
+        if (sk == "room:copilot-42") {
+            stream_events.emplace_back(seq, cnt);
+        }
+    });
+
+    sync.connect();
+
+    // Server HELLO_ACK publishes a superset schema with server-assigned IDs.
+    constexpr uint64_t kSrvToolEvent = 10;
+    constexpr uint64_t kSrvColName = 101;
+    constexpr uint64_t kSrvColStatus = 102;
+    constexpr uint64_t kSrvColExtraKnownToServer = 199;
+    constexpr uint64_t kSrvColUnlisted = 777;
+    constexpr uint64_t kSrvVLink = 15;
+    constexpr uint64_t kSrvUnknownModel = 20;
+    constexpr uint64_t kSrvLinkList = 30;      // _ChatMessage_ToolEvent_tools
+    constexpr uint64_t kSrvLinkToOne = 31;     // _AgentAction_Agent_agent
+    constexpr uint64_t kSrvUnionTable = 40;    // _RoutingSignal
+    constexpr uint64_t kSrvGeoTable = 50;      // _UnknownGeo
+    constexpr uint64_t kSrvTotallyUnmapped = 999;
+
+    const lattice::hlc_t base_hlc = lattice::pack_hlc(1735689600000ULL, 1);
+    const uint32_t srv_actor = 0x11223344u;
+
+    {
+        using namespace lattice::wire_v2;
+        msg_hello_ack ack;
+        ack.server_hlc = base_hlc;
+        ack.negotiated_flags = kCapIntern | kCapEphemeral;
+        ack.max_frame_bytes = static_cast<uint32_t>(kMaxUncompressedFrameBytes);
+        ack.tables = {
+            {kSrvToolEvent, "ToolEvent", table_kind::model, {
+                {kSrvColName, "name"},
+                {kSrvColStatus, "status"},
+                {kSrvColExtraKnownToServer, "serverOnlyPayload"},
+            }},
+            {kSrvVLink, "_ToolEvent_vlink", table_kind::link_list, {}},
+            {kSrvUnknownModel, "RoomSecretAudit", table_kind::model, {
+                {1, "secret"},
+            }},
+            {kSrvLinkList, "_ChatMessage_ToolEvent_tools", table_kind::link_list, {}},
+            {kSrvLinkToOne, "_AgentAction_Agent_agent", table_kind::link_to_one, {}},
+            {kSrvUnionTable, "_RoutingSignal", table_kind::union_table, {
+                {1, "reason"},
+            }},
+            {kSrvGeoTable, "_UnknownGeo", table_kind::geo_list, {}},
+        };
+        frame f;
+        f.flags = kFlagIntern;
+        f.req_id = 1;
+        f.message = std::move(ack);
+        transport->deliver_from_server(f);
+    }
+    ASSERT_TRUE(sync.is_ready());
+    ASSERT_TRUE(errors.empty());
+
+    const l_uuid te1_gid = l_uuid::generate();
+    const l_uuid te2_gid = l_uuid::generate();
+    const l_uuid te3_gid = l_uuid::generate();
+    const l_uuid unknown_obj_gid = l_uuid::generate();
+    const l_uuid link_row_gid = l_uuid::generate();
+    const l_uuid union_row_gid = l_uuid::generate();
+
+    // 1. BOOTSTRAP_BEGIN + BOOTSTRAP_CHUNK + BOOTSTRAP_END mixing unknown
+    //    models, link tables, union tables, geo lists, unknown rhs_type_id,
+    //    and unknown columns alongside registered ToolEvent inserts.
+    {
+        using namespace lattice::wire_v2;
+        frame f;
+        f.flags = kFlagIntern;
+        f.message = msg_bootstrap_begin{"room:copilot-42", 5, base_hlc + 10, 15};
+        transport->deliver_from_server(f);
+    }
+    {
+        using namespace lattice::wire_v2;
+        msg_bootstrap_chunk chunk;
+        chunk.scope_key = "room:copilot-42";
+        chunk.chunk_index = 0;
+
+        // Unregistered model insert / update / erase / scope_exit
+        chunk.instructions.push_back(instruction{instr_insert_object{
+            kSrvUnknownModel, unknown_obj_gid, base_hlc + 11, srv_actor,
+            {{1, wire_value(std::string("server-secret")), base_hlc + 11, srv_actor}}
+        }});
+        chunk.instructions.push_back(instruction{instr_update_columns{
+            kSrvUnknownModel, unknown_obj_gid,
+            {{1, wire_value(std::string("updated-secret")), base_hlc + 12, srv_actor}}
+        }});
+        chunk.instructions.push_back(instruction{instr_erase_object{
+            kSrvUnknownModel, unknown_obj_gid, base_hlc + 13, srv_actor
+        }});
+        chunk.instructions.push_back(instruction{instr_scope_exit{
+            kSrvUnknownModel, unknown_obj_gid, "", base_hlc + 14, srv_actor
+        }});
+
+        // Unregistered link tables: set_link, link_list_insert, link_list_move, link_list_erase
+        chunk.instructions.push_back(instruction{instr_set_link{
+            kSrvLinkToOne, unknown_obj_gid, te1_gid, kSrvUnknownModel, base_hlc + 15, srv_actor
+        }});
+        chunk.instructions.push_back(instruction{instr_link_list_insert{
+            kSrvLinkList, link_row_gid, unknown_obj_gid, te1_gid, 0, "a0", base_hlc + 16, srv_actor
+        }});
+        chunk.instructions.push_back(instruction{instr_link_list_move{
+            kSrvLinkList, link_row_gid, unknown_obj_gid, "a1", base_hlc + 17, srv_actor
+        }});
+        chunk.instructions.push_back(instruction{instr_link_list_erase{
+            kSrvLinkList, link_row_gid, unknown_obj_gid, base_hlc + 18, srv_actor
+        }});
+
+        // Registered virtual link table pointing at an UNREGISTERED server rhs_type_id
+        // (both link_list_insert and set_link must skip cleanly without violating rhs_type NOT NULL)
+        chunk.instructions.push_back(instruction{instr_link_list_insert{
+            kSrvVLink, l_uuid::generate(), te1_gid, unknown_obj_gid, kSrvUnknownModel, "b0", base_hlc + 19, srv_actor
+        }});
+        chunk.instructions.push_back(instruction{instr_set_link{
+            kSrvVLink, te1_gid, unknown_obj_gid, kSrvUnknownModel, base_hlc + 19, srv_actor
+        }});
+
+        // Unregistered @Union table & geo list & totally unmapped table_id
+        chunk.instructions.push_back(instruction{instr_union_upsert{
+            kSrvUnionTable, union_row_gid, "handoff",
+            base_hlc + 20, srv_actor,
+            {{1, wire_value(std::string("route-to-worker")), base_hlc + 20, srv_actor}}
+        }});
+        chunk.instructions.push_back(instruction{instr_geo_list_replace{
+            kSrvGeoTable, unknown_obj_gid, base_hlc + 21, srv_actor,
+            {lattice::geo_bounds(1.0, 2.0, 3.0, 4.0)}
+        }});
+        chunk.instructions.push_back(instruction{instr_insert_object{
+            kSrvTotallyUnmapped, l_uuid::generate(), base_hlc + 22, srv_actor, {}
+        }});
+
+        // Registered ToolEvent #1 with known cols + unknown server columns
+        chunk.instructions.push_back(instruction{instr_insert_object{
+            kSrvToolEvent, te1_gid, base_hlc + 23, srv_actor,
+            {
+                {kSrvColName, wire_value(std::string("read_settings")), base_hlc + 23, srv_actor},
+                {kSrvColStatus, wire_value(std::string("running")), base_hlc + 23, srv_actor},
+                {kSrvColExtraKnownToServer, wire_value(std::string("drop-me")), base_hlc + 23, srv_actor},
+                {kSrvColUnlisted, wire_value(int64_t{42}), base_hlc + 23, srv_actor},
+            }
+        }});
+
+        // Registered ToolEvent #2 via scope_enter carrying unknown server col + unregistered link sub-instruction
+        instr_scope_enter te2_enter;
+        te2_enter.table_id = kSrvToolEvent;
+        te2_enter.global_id = te2_gid;
+        te2_enter.enter_hlc = base_hlc + 24;
+        te2_enter.actor_hash = srv_actor;
+        te2_enter.columns = {
+            {kSrvColName, wire_value(std::string("prepare_settings_change")), base_hlc + 24, srv_actor},
+            {kSrvColStatus, wire_value(std::string("pending")), base_hlc + 24, srv_actor},
+            {kSrvColExtraKnownToServer, wire_value(std::string("extra-ignored")), base_hlc + 24, srv_actor},
+        };
+        te2_enter.sub_instructions.push_back(instruction{instr_link_list_insert{
+            kSrvLinkList, l_uuid::generate(), unknown_obj_gid, te2_gid, 0, "a2", base_hlc + 24, srv_actor
+        }});
+        chunk.instructions.push_back(instruction{std::move(te2_enter)});
+
+        // Unregistered parent scope_enter whose sub_instructions carry an unregistered union
+        instr_scope_enter unknown_enter;
+        unknown_enter.table_id = kSrvUnknownModel;
+        unknown_enter.global_id = l_uuid::generate();
+        unknown_enter.enter_hlc = base_hlc + 25;
+        unknown_enter.actor_hash = srv_actor;
+        unknown_enter.sub_instructions.push_back(instruction{instr_union_upsert{
+            kSrvUnionTable, l_uuid::generate(), "done", base_hlc + 25, srv_actor, {}
+        }});
+        chunk.instructions.push_back(instruction{std::move(unknown_enter)});
+
+        frame f;
+        f.flags = kFlagIntern;
+        f.message = std::move(chunk);
+        transport->deliver_from_server(f);
+    }
+    {
+        using namespace lattice::wire_v2;
+        frame f;
+        f.flags = kFlagIntern;
+        f.message = msg_bootstrap_end{"room:copilot-42", 5};
+        transport->deliver_from_server(f);
+    }
+
+    EXPECT_TRUE(errors.empty()) << (errors.empty() ? "" : errors[0]);
+    EXPECT_TRUE(bootstrap_done);
+    EXPECT_EQ(bootstrap_wm, 5u);
+    EXPECT_EQ(bootstrap_applied, 2u);
+    {
+        auto rec = sync.get_scope_record("room:copilot-42");
+        ASSERT_TRUE(rec.has_value());
+        EXPECT_EQ(rec->state, lattice::scope_state::active);
+        EXPECT_EQ(rec->watermark_seq, 5u);
+    }
+    EXPECT_EQ(scalar_int(owner->get()->db(), "SELECT COUNT(*) FROM ToolEvent WHERE scopeKey = 'room:copilot-42'"), 2);
+    EXPECT_EQ(scalar_int(owner->get()->db(), "SELECT COUNT(*) FROM \"_ToolEvent_vlink\""), 0);
+    {
+        auto rows = owner->get()->db().query(
+            "SELECT name, status FROM ToolEvent WHERE globalId = ?", {te1_gid.to_string()});
+        ASSERT_EQ(rows.size(), 1u);
+        EXPECT_EQ(std::get<std::string>(rows[0].at("name")), "read_settings");
+        EXPECT_EQ(std::get<std::string>(rows[0].at("status")), "running");
+    }
+
+    // 2. STREAM_TX (seq=6) mixing unknown tables/links/unions/columns with
+    //    ToolEvent update + new ToolEvent insert.
+    {
+        using namespace lattice::wire_v2;
+        msg_stream_tx stx;
+        stx.scope_key = "room:copilot-42";
+        stx.scope_seq = 6;
+        stx.tx_hlc = base_hlc + 100;
+        stx.origin_actor = srv_actor;
+        stx.instructions = {
+            instruction{instr_insert_object{
+                kSrvUnknownModel, l_uuid::generate(), base_hlc + 101, srv_actor, {}
+            }},
+            instruction{instr_set_link{
+                kSrvLinkToOne, unknown_obj_gid, te1_gid, 0, base_hlc + 102, srv_actor
+            }},
+            instruction{instr_link_list_insert{
+                kSrvLinkList, l_uuid::generate(), unknown_obj_gid, te3_gid, 0, "z0", base_hlc + 103, srv_actor
+            }},
+            instruction{instr_union_upsert{
+                kSrvUnionTable, l_uuid::generate(), "consult",
+                base_hlc + 104, srv_actor,
+                {{1, wire_value(std::string("ping")), base_hlc + 104, srv_actor}}
+            }},
+            instruction{instr_update_columns{
+                kSrvToolEvent, te1_gid,
+                {
+                    {kSrvColExtraKnownToServer, wire_value(std::string("ignored-update")), base_hlc + 105, srv_actor},
+                    {kSrvColStatus, wire_value(std::string("ok")), base_hlc + 105, srv_actor},
+                }
+            }},
+            // Live-row LWW merge via insert_object with unknown + known column
+            instruction{instr_insert_object{
+                kSrvToolEvent, te2_gid, base_hlc + 106, srv_actor,
+                {
+                    {kSrvColUnlisted, wire_value(std::string("skip-live-merge")), base_hlc + 106, srv_actor},
+                    {kSrvColStatus, wire_value(std::string("ok")), base_hlc + 106, srv_actor},
+                }
+            }},
+            // Fresh ToolEvent #3 insert with unknown column
+            instruction{instr_insert_object{
+                kSrvToolEvent, te3_gid, base_hlc + 107, srv_actor,
+                {
+                    {kSrvColName, wire_value(std::string("complete_settings_turn")), base_hlc + 107, srv_actor},
+                    {kSrvColStatus, wire_value(std::string("ok")), base_hlc + 107, srv_actor},
+                    {kSrvColExtraKnownToServer, wire_value(std::string("ignored-new")), base_hlc + 107, srv_actor},
+                }
+            }},
+        };
+        frame f;
+        f.flags = kFlagIntern;
+        f.message = std::move(stx);
+        transport->deliver_from_server(f);
+    }
+
+    EXPECT_TRUE(errors.empty()) << (errors.empty() ? "" : errors[0]);
+    ASSERT_EQ(stream_events.size(), 1u);
+    EXPECT_EQ(stream_events[0].first, 6u);
+    EXPECT_EQ(stream_events[0].second, 3u);
+    {
+        auto rec = sync.get_scope_record("room:copilot-42");
+        ASSERT_TRUE(rec.has_value());
+        EXPECT_EQ(rec->watermark_seq, 6u);
+    }
+    EXPECT_EQ(scalar_int(owner->get()->db(), "SELECT COUNT(*) FROM ToolEvent WHERE scopeKey = 'room:copilot-42'"), 3);
+    EXPECT_EQ(scalar_int(owner->get()->db(), "SELECT COUNT(*) FROM ToolEvent WHERE status = 'ok'"), 3);
+
+    // 3. STREAM_TX (seq=7) containing ONLY an unknown-column update on a known row:
+    //    must succeed cleanly as a 0-change no-op and advance watermark.
+    {
+        using namespace lattice::wire_v2;
+        msg_stream_tx stx;
+        stx.scope_key = "room:copilot-42";
+        stx.scope_seq = 7;
+        stx.tx_hlc = base_hlc + 200;
+        stx.origin_actor = srv_actor;
+        stx.instructions = {
+            instruction{instr_update_columns{
+                kSrvToolEvent, te1_gid,
+                {{kSrvColExtraKnownToServer, wire_value(std::string("only-unknown")), base_hlc + 201, srv_actor}}
+            }},
+        };
+        frame f;
+        f.flags = kFlagIntern;
+        f.message = std::move(stx);
+        transport->deliver_from_server(f);
+    }
+    EXPECT_TRUE(errors.empty()) << (errors.empty() ? "" : errors[0]);
+    ASSERT_EQ(stream_events.size(), 2u);
+    EXPECT_EQ(stream_events[1].first, 7u);
+    EXPECT_EQ(stream_events[1].second, 0u);
+    EXPECT_EQ(sync.get_scope_record("room:copilot-42")->watermark_seq, 7u);
+
+    // 4. Local-ID apply (ids_are_server_ids == false) MUST still fail loudly with wire_error.
+    {
+        using namespace lattice::wire_v2;
+        const instruction bad_local_table{instr_insert_object{
+            999999u, l_uuid::generate(), base_hlc + 300, srv_actor, {}
+        }};
+        EXPECT_THROW(
+            lattice::sync_v2_applier::apply_instruction(
+                owner->get()->db(), local_schema, "room:copilot-42", bad_local_table, false),
+            wire_error);
+
+        const uint64_t local_te_tid = local_schema.local_table_id("ToolEvent");
+        const instruction bad_local_col{instr_insert_object{
+            local_te_tid, l_uuid::generate(), base_hlc + 301, srv_actor,
+            {{999999u, wire_value(std::string("nope")), base_hlc + 301, srv_actor}}
+        }};
+        EXPECT_THROW(
+            lattice::sync_v2_applier::apply_instruction(
+                owner->get()->db(), local_schema, "room:copilot-42", bad_local_col, false),
+            wire_error);
+    }
+
+    delete owner;
+}
+
 }  // namespace
